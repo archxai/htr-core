@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "htr-core"
+version = "0.1.0"
+description = "Core engine for Handwritten Text Recognition"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "transformers",
+    "opencv-python-headless",
+    "numpy",
+    "Pillow",
+    "huggingface-hub",
+    "shapely",
+    "torch", 
+    "torchvision",
+    "rfdetr",
+]
+
+[project.optional-dependencies]
+# Add later on if needed, e.g. "fastapi = ['fastapi', 'uvicorn']"
