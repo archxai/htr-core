@@ -2,7 +2,7 @@
 import os
 import logging
 import threading
-import time  # Lisätty ajan mittaukseen
+import time  # Added for performance benchmarking
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -16,7 +16,7 @@ from transformers.models.vit.modeling_vit import ViTEmbeddings, ViTPatchEmbeddin
 from collections import defaultdict, deque
 from rfdetr import RFDETRSeg2XLarge
 
-# Yritetään importata BetterTransformer optimointia varten
+# Attempt to import BetterTransformer for inference optimization (via Hugging Face Optimum)
 try:
     from optimum.bettertransformer import BetterTransformer
 except ImportError:
@@ -32,6 +32,7 @@ DEFAULT_DETECTION_FILENAME = "checkpoint_best_total.pth"
 IMG_HEIGHT = 192
 IMG_WIDTH = 1024
 
+# Mapping of language keys to their respective Hugging Face model repositories
 LANGUAGE_MAP = {
     "estonian": "Kansallisarkisto/estonian-large-handwritten",
     "finnish": "Kansallisarkisto/multicentury-htr-model",
@@ -40,10 +41,16 @@ LANGUAGE_MAP = {
 }
 
 # --- PATCHES FOR VARIABLE IMAGE SIZE ---
+# TrOCR's ViT encoder typically expects fixed input sizes. 
+# These patches enable the model to handle variable dimensions via interpolation.
 _EMBEDDINGS_PATCHED = False
 _PATCH_LOCK = threading.Lock()
 
 def _patch_trocr_embeddings() -> None:
+    """
+    Monkey-patches the ViT embeddings to allow the model to process images 
+    of different sizes by enabling position encoding interpolation.
+    """
     global _EMBEDDINGS_PATCHED
     with _PATCH_LOCK:
         if _EMBEDDINGS_PATCHED: return
@@ -56,6 +63,7 @@ def _patch_trocr_embeddings() -> None:
             return self.projection(pixel_values).flatten(2).transpose(1, 2)
         
         def patch_vit_forward(self: ViTEmbeddings, *args: Any, **kwargs: Any) -> Any:
+            # Force interpolation of position embeddings for variable input sizes
             kwargs["interpolate_pos_encoding"] = True
             return original_embeddings_forward(self, *args, **kwargs)
             
@@ -64,15 +72,27 @@ def _patch_trocr_embeddings() -> None:
 
 # --- UTILITIES ---
 def _crop_line(image_np: np.ndarray, polygon: List[List[int]]) -> np.ndarray:
+    """
+    Crops a text line from an image using a polygon mask.
+    Fills the background outside the polygon with white.
+    """
     contour = np.array(polygon, dtype=np.int32)
     x, y, w, h = cv2.boundingRect(contour)
-    if w <= 0 or h <= 0: return np.full((64, 256, 3), 255, dtype=np.uint8)
+    if w <= 0 or h <= 0: 
+        return np.full((64, 256, 3), 255, dtype=np.uint8)
+    
     cropped = image_np[y:y+h, x:x+w]
     mask = np.zeros((h, w), dtype=np.uint8)
     cv2.drawContours(mask, [contour - [x, y]], -1, 255, -1, cv2.LINE_AA)
+    
+    # Return cropped image with white background outside the contour
     return np.where(mask[:,:,None] == 255, cropped, 255)
 
 class GraphBasedOrdering:
+    """
+    Determines the reading order of detected text lines using a 
+    directed acyclic graph (DAG) and topological sorting.
+    """
     def __init__(self, text_direction: str = "lr") -> None:
         self.text_direction = text_direction
 
@@ -89,17 +109,30 @@ class GraphBasedOrdering:
         }
 
     def _should_precede(self, left: Dict[str, float], right: Dict[str, float]) -> bool:
+        """
+        Heuristic to determine if 'left' line should come before 'right' line.
+        Checks for vertical overlap to decide between horizontal or vertical ordering.
+        """
         vertical_overlap = min(left["y_max"], right["y_max"]) - max(left["y_min"], right["y_min"])
         avg_height = (left["height"] + right["height"]) / 2
+        
+        # If lines overlap vertically by more than 50%, order them horizontally
         if vertical_overlap > 0.5 * avg_height:
             return left["anchor"][0] < right["anchor"][0] if self.text_direction == "lr" else left["anchor"][0] > right["anchor"][0]
+        
+        # Otherwise, order them vertically (top to bottom)
         return left["anchor"][1] < right["anchor"][1]
 
     def order(self, lines: List) -> List[int]:
+        """
+        Sorts lines based on the spatial relationship graph.
+        """
         if not lines: return []
         features = [self._get_features(line) for line in lines]
         graph = defaultdict(list)
         in_degree = [0] * len(lines)
+        
+        # Build the dependency graph
         for i in range(len(lines)):
             for j in range(i + 1, len(lines)):
                 if self._should_precede(features[i], features[j]):
@@ -107,10 +140,12 @@ class GraphBasedOrdering:
                 else:
                     graph[j].append(i); in_degree[i] += 1
         
+        # Topological sort (Kahn's algorithm)
         queue = deque(index for index, degree in enumerate(in_degree) if degree == 0)
         result = []
         while queue or len(result) < len(lines):
             if not queue:
+                # Fallback to spatial sorting if cycles are detected
                 remaining = set(range(len(lines))) - set(result)
                 node = min(remaining, key=lambda idx: (features[idx]["anchor"][1], features[idx]["anchor"][0]))
             else:
@@ -127,10 +162,15 @@ class LineResult:
     text: str
     bbox: Tuple[int, int, int, int]
 
+# Global cache to prevent reloading models across different processor instances
 _MODEL_CACHE = {"det": None, "rec": {}}
 _CACHE_LOCK = threading.Lock()
 
 class HTRStandaloneProcessor:
+    """
+    Main processor for Handwritten Text Recognition (HTR).
+    Handles text line detection, reading order, and transcription.
+    """
     def __init__(
         self, 
         language: str, 
@@ -150,22 +190,28 @@ class HTRStandaloneProcessor:
         _patch_trocr_embeddings()
         
         if self.device == "cpu":            
+            # CPU-specific optimizations
             optimal_threads = min(32, os.cpu_count() or 1) 
             torch.set_num_threads(optimal_threads)
             torch.set_num_interop_threads(1)
             torch.set_float32_matmul_precision('high')
             
-            # CPU:lla Batch Size 1 on usein nopein ja muistitehokkain
+            # On CPU, a batch size of 1 is often the most memory-efficient and fastest
             self.batch_size = 1 
             logger.info(f"CPU Optimizations: {optimal_threads} threads, batch_size=1")
         else:
-            self.batch_size = 16 # GPU:lla batching toimii
+            # On GPU, batching provides significant throughput improvements
+            self.batch_size = 16 
         
         self._load_models()
-      
 
     def _load_models(self):
+        """
+        Loads detection and recognition models into the global cache.
+        Applies quantization and BetterTransformer optimizations where possible.
+        """
         with _CACHE_LOCK:
+            # Load Detection Model
             if _MODEL_CACHE["det"] is None:
                 logger.info(f"Loading Detection Model...")
                 weights = hf_hub_download(repo_id=self.det_repo, filename=self.det_file)
@@ -174,11 +220,13 @@ class HTRStandaloneProcessor:
                 _MODEL_CACHE["det"] = model
             self.det_model = _MODEL_CACHE["det"]
 
+            # Load Recognition Model
             if self.language_repo not in _MODEL_CACHE["rec"]:
                 logger.info(f"Loading Recognition Model ({self.language_repo})...")
                 processor = TrOCRProcessor.from_pretrained(self.language_repo, size={"height": IMG_HEIGHT, "width": IMG_WIDTH})
                 model = VisionEncoderDecoderModel.from_pretrained(self.language_repo, dtype=torch.float32).to(self.device)
                 
+                # Optimization: Use BetterTransformer if available
                 if BetterTransformer:
                     try:
                         model = BetterTransformer.transform(model)
@@ -187,6 +235,8 @@ class HTRStandaloneProcessor:
                         logger.warning(f"BetterTransformer failed: {e}")
 
                 model.eval()
+                
+                # Optimization: Dynamic Quantization for CPU
                 if self.device == "cpu":
                     try:
                         model = torch.quantization.quantize_dynamic(
@@ -201,6 +251,9 @@ class HTRStandaloneProcessor:
             self.rec_model, self.processor = _MODEL_CACHE["rec"][self.language_repo]
 
     def process(self, image: Union[Image.Image, np.ndarray]) -> List[LineResult]:
+        """
+        Executes the full HTR pipeline: Detection -> Ordering -> Recognition.
+        """
         total_start = time.perf_counter()
         
         if isinstance(image, np.ndarray):
@@ -211,9 +264,12 @@ class HTRStandaloneProcessor:
         # --- 1. DETECTION PHASE ---
         det_start = time.perf_counter()
         logger.info(f"Starting detection on image {w}x{h}...")
+        
+        # Resize input for detection model (maintaining aspect ratio)
         scale = min(1.0, 1152 / max(h, w))
         det_input = cv2.resize(image_np, (int(w * scale), int(h * scale)))
         det_tensor = torch.from_numpy(det_input).permute(2, 0, 1).float().div(255.0).to(self.device)
+        
         detections = self.det_model.predict(det_tensor, threshold=self.conf_threshold)
         
         class_ids = np.asarray(getattr(detections, "class_id", []))
@@ -223,6 +279,7 @@ class HTRStandaloneProcessor:
             logger.info("No text lines detected.")
             return []
 
+        # Extract contours for text lines (class_id >= 2)
         line_mask_indices = np.where(class_ids >= 2)[0]
         raw_lines = []
         for i in line_mask_indices:
@@ -238,6 +295,7 @@ class HTRStandaloneProcessor:
             logger.info("No valid text line contours found.")
             return []
 
+        # Determine the correct reading order
         ordered_indices = self.orderer.order([r["bbox"] for r in raw_lines])
         det_end = time.perf_counter()
         logger.info(f"Detection completed in {det_end - det_start:.3f}s. Found {len(ordered_indices)} lines.")
@@ -246,7 +304,6 @@ class HTRStandaloneProcessor:
         rec_start = time.perf_counter()
         final_results = []
         
-        # Calculate total number of batches for logging purposes
         total_lines = len(ordered_indices)
         total_batches = (total_lines + self.batch_size - 1) // self.batch_size
         
@@ -254,7 +311,7 @@ class HTRStandaloneProcessor:
         
         with torch.inference_mode():
             for i in range(0, total_lines, self.batch_size):
-                # Each loop has it's own benchmarking for better insight into performance
+                # Per-batch benchmarking
                 batch_start = time.perf_counter()
                 
                 batch_num = (i // self.batch_size) + 1
@@ -266,7 +323,7 @@ class HTRStandaloneProcessor:
                     cropped = _crop_line(image_np, line_data["polygon"])
                     batch_images.append(Image.fromarray(cropped))
                 
-                # Mallin ajo
+                # Model inference
                 inputs = self.processor(batch_images, return_tensors="pt", padding=True).pixel_values.to(self.device, torch.float32)
                 generated_ids = self.rec_model.generate(inputs, max_new_tokens=128, use_cache=True)
                 texts = self.processor.batch_decode(generated_ids, skip_special_tokens=True)
@@ -286,7 +343,7 @@ class HTRStandaloneProcessor:
         rec_end = time.perf_counter()
         total_end = time.perf_counter()
 
-        # --- FINAL MONITORING LOG ---
+        # --- FINAL PERFORMANCE REPORT ---
         total_duration = total_end - total_start
         det_duration = det_end - det_start
         rec_duration = rec_end - rec_start
