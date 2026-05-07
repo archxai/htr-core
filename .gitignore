@@ -1,3 +1,6 @@
 # .gitignore
 *.egg-info/
 __pycache__/
+db_ref/
+.continue/
+.vscode/

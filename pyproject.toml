@@ -1,24 +1,41 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "htr-core"
 version = "0.1.0"
-description = "Core engine for Handwritten Text Recognition"
-readme = "README.md"
-requires-python = ">=3.9"
+description = "High-performance Core engine for Handwritten Text Recognition using RF-DETR and TrOCR"
+readme = "readme.md"
+requires-python = ">=3.10" # Recommended 3.10+ for optimal typing support and performance
 dependencies = [
     "transformers",
-    "opencv-python-headless",
+    "opencv-python-headless", # Headless version is optimal for Docker/Server environments
     "numpy",
     "Pillow",
     "huggingface-hub",
     "shapely",
-    "torch", 
+    "torch",
     "torchvision",
     "rfdetr",
+    "asyncpg",                # REQUIRED: For asynchronous database connectivity (database.py)
+    "pydantic>=2.0",          # REQUIRED: For strict data validation (core.py)
+    "python-dotenv",          # REQUIRED: For environment variable management (database.py)
+    "optimum",                # RECOMMENDED: Enables BetterTransformer optimization (core.py)
 ]
 
 [project.optional-dependencies]
-# Add later on if needed, e.g. "fastapi = ['fastapi', 'uvicorn']"
+# Development tools for testing and linting
+dev = [
+    "pytest",
+    "black",
+    "isort",
+]
+
+[project.urls]
+Homepage = "https://github.com/archxai/htr-core"
+
+# THIS SECTION RESOLVES THE "Multiple top-level packages" ERROR
+# It forces setuptools to only include the htr_core package
+[tool.setuptools.packages.find]
+include = ["htr_core*"]
