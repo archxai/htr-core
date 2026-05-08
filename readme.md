@@ -1,160 +1,123 @@
 # ArchXAI HTR Core
 
-A high-performance Handwritten Text Recognition (HTR) engine designed for the transcription of historical documents. This library combines **RF-DETR** for precise text line detection and **TrOCR** for sequence-to-sequence transcription.
+A high-performance, production-grade Handwritten Text Recognition (HTR) engine designed for the transcription of historical documents. This library combines **RF-DETR** for precise text line detection and **TrOCR** for sequence-to-sequence transcription, featuring a robust asynchronous persistence layer for large-scale archival processing.
 
-The core engine is built to be hardware-agnostic and can be integrated into various interfaces such as CLI tools, FastAPI servers, Gradio apps, or MCP (Model Context Protocol) servers.
+The engine is designed to be hardware-agnostic and can be integrated into CLI tools, FastAPI servers, or high-throughput batch processing pipelines.
 
 ## 🚀 Features
 
-- **Automatic Language Mapping**: Simple language names (e.g., "Finnish") are automatically mapped to the correct HuggingFace model repositories.
+- **Identity Guard (SHA256)**: Implements content-addressable tracking. The system hashes images before processing to skip AI inference for files already present in the database, saving massive GPU/CPU resources.
+- **State-Aware Processing**: Integrated tracking of document lifecycles (Detection $\rightarrow$ Recognition $\rightarrow$ Finished) via a dedicated processing status machine.
+- **Automatic Language Mapping**: Simple language names (e.g., "Finnish") are automatically mapped to specific HuggingFace model repositories (Kansallisarkisto).
 - **Multi-Language Support**: Pre-configured for Finnish, Swedish, Estonian, and Latvian.
-- **Hybrid Input Support**: Accepts both `PIL.Image` and `numpy` arrays as input.
 - **Deep CPU Optimizations**: 
     - **Dynamic Quantization (int8)**: Reduces model size and increases inference speed on CPUs.
-    - **Smart Thread Management**: Prevents CPU over-subscription by limiting threads to an optimal "sweet spot" (typically 16), avoiding the synchronization overhead common in high-core virtual servers.
-    - **BetterTransformer Integration**: Utilizes optimized kernels for faster Transformer inference.
-    - **Adaptive Batching**: Automatically adjusts batch sizes based on the compute device (optimizing for memory bandwidth on CPU and throughput on GPU).
-- **Real-time Performance Monitoring**: Detailed logging of processing times for detection, transcription, and overall lines-per-second throughput.
-- **Smart Text Ordering**: A graph-based topological sort ensures that text lines are read in the correct logical sequence, regardless of detection order.
-- **Variable Image Support**: Custom patches allow the model to process long, rectangular text lines (e.g., 1024x192) instead of only square images.
+    - **Smart Thread Management**: Capped at 32 threads to optimize throughput and prevent synchronization overhead on high-core virtual servers.
+    - **BetterTransformer Integration**: Utilizes `optimum` kernels for faster Transformer inference.
+    - **Adaptive Batching**: Automatically adjusts batch sizes (e.g., 1 for CPU, 16 for GPU) to optimize memory bandwidth.
+- **Smart Text Ordering**: A graph-based topological sort using a Directed Acyclic Graph (DAG) ensures text lines are read in the correct logical sequence, regardless of detection order.
+- **Variable Image Support**: Custom monkey-patches to ViT embeddings allow the model to handle long, rectangular text lines (1024x192) without distortion.
 
 ---
 
-## 🛠 Installation
+## 🛠 Installation & Setup
 
-Since this library depends on **PyTorch**, the installation process varies depending on your hardware (NVIDIA GPU vs. CPU). **Installing PyTorch incorrectly is the most common cause of runtime errors.**
+### 1. PyTorch Installation
+**Critical:** Install PyTorch separately to match your hardware before installing the HTR Core. Visit the [Official PyTorch Page](https://pytorch.org/get-started/locally/).
 
-### ⚠️ Important: PyTorch Versioning
-If you simply run `pip install .`, you may get a version of PyTorch that does not match your CUDA version or installs a CPU-only version when you have a GPU. **We strongly recommend installing PyTorch separately before installing the HTR Core.**
+- **NVIDIA GPU (Example CUDA 12.1):** 
+  `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121`
+- **CPU Only:** 
+  `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`
 
----
+### 2. Install HTR Core
+```bash
+git clone https://github.com/your-username/htr-core.git
+cd htr-core
+pip install -e .
+```
 
-### Option 1: Using Python `venv` (pip)
+### 3. Database Deployment (Strongly Recommended)
+To unlock the **Identity Guard**, **Rerun logic**, and **Processing Status** features, the use of the `db-core` repository is strongly encouraged. Or set up your own Postgres database manually and alter the .env file and possible other required settings accordingly.
 
-1. **Create and activate the environment:**
-   ```bash
-   python -m venv htr_env
-   # Windows:
-   htr_env\Scripts\activate
-   # Linux/macOS:
-   source htr_env/bin/activate
-   ```
+**Deploy via `db-core`:**
+The database is provided as a Dockerized solution including **PostgreSQL 18** and **Adminer** (a web-based GUI for database management).
 
-2. **Install PyTorch (The Critical Step):**
-   Go to the [Official PyTorch Get Started page](https://pytorch.org/get-started/locally/) to select your OS and CUDA version.
+1. Clone the private database repository: [github.com/archxai/db-core](https://github.com/archxai/db-core).
+2. Run `docker-compose up -d`.
+3. If needed access the adminer to see the database 'GUI' via `http://localhost:8080`.
 
-   - **For NVIDIA GPU (Example CUDA 12.1):**
-     ```bash
-     pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-     ```
-   - **For CPU Only (No GPU):**
-     ```bash
-     pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-     ```
+> **Note:** For full details on the database schema, table relations (Documents, Pictures, Texts, Metadata), and initialization scripts, please refer to the `db-core` repository.
 
-3. **Install HTR Core:**
-   ```bash
-   git clone https://github.com/your-username/htr-core.git
-   cd htr-core
-   pip install -e .
-   ```
+### 4. Environment Configuration
+Check (or create if not exist) a `.env` file in the `htr-core` root with below settings to connect this HTR engine to your Dockerized database:
+```env
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=archxai_db
+DB_USER=archxai_user
+DB_PASS=archxai_pass123
 
----
-
-### Option 2: Using `conda` (Recommended for Data Science)
-
-1. **Create and activate the environment:**
-   ```bash
-   conda create -n htr_env python=3.12
-   conda activate htr_env
-   ```
-
-2. **Install PyTorch via Conda:**
-   - **For NVIDIA GPU (Example CUDA 12.1):**
-     ```bash
-     conda install pytorch torchvision pytorch-cuda=12.1 -c pytorch -c nvidia
-     ```
-   - **For CPU Only:**
-     ```bash
-     conda install pytorch torchvision cpuonly -c pytorch
-     ```
-
-3. **Install HTR Core:**
-   ```bash
-   git clone https://github.com/your-username/htr-core.git
-   cd htr-core
-   pip install -e .
-   ```
-
----
-
-### 🔍 Troubleshooting Installation
-
-| Issue | Solution |
-| :--- | :--- |
-| `ModuleNotFoundError: No module named 'torch'` | PyTorch didn't install. Re-run the PyTorch installation step above. |
-| `RuntimeError: CUDA out of memory` | Your GPU is too small for the model. Use `--device cpu` in the CLI. |
-| `AssertionError: Torch not compiled with CUDA enabled` | You installed the CPU version of Torch but tried to use `device='cuda'`. Re-install Torch using the CUDA index URL. |
-| `ImportError: DLL load failed` (Windows) | Install [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
+# App Settings
+LOG_LEVEL=INFO
+```
 
 ---
 
 ## 💻 Usage
 
 ### Option A: Command Line Interface (CLI)
-
-The CLI provides a detailed **Performance Report** at the end of each execution, showing the time spent in detection vs. recognition.
-
-#### ⚡ Running on CPU (Optimized)
-```bash
-python cli.py path/to/image.jpg --lang Finnish --device cpu --output result.txt
-```
+#### Created only for reference
+The CLI orchestrates the full pipeline: **Identity Check $\rightarrow$ Detection $\rightarrow$ Transcription $\rightarrow$ DB Persistence**.
 
 #### 🚀 Running on GPU (CUDA)
 ```bash
-python cli.py path/to/image.jpg --lang Estonian --device cuda --output result.txt
+python cli.py /path/to/images/ --lang Estonian --device cuda --output-dir ./results
 ```
 
-**CLI Arguments:**
+#### ⚡ Running on CPU (Optimized)
+```bash
+python cli.py /path/to/images/ --lang Finnish --device cpu --output-dir ./results
+```
+
+**Key CLI Arguments:**
 | Argument | Description | Default |
 | :--- | :--- | :--- |
-| `input` | Path to the input image (Required) | N/A |
-| `--lang` | Language: `Finnish`, `Swedish`, `Estonian`, `Latvian` | `Finnish` |
-| `--mode` | Processing mode: `Fast`, `Balanced`, `Detailed` | `Balanced` |
-| `--device` | Compute device: `cuda` or `cpu` (Auto-detects if omitted) | `None` |
-| `--output` | Path to save results as a `.txt` file | `None` |
+| `input` | Path to image or directory (Required) | N/A |
+| `--lang` | `Finnish`, `Swedish`, `Estonian`, `Latvian` | `Finnish` |
+| `--mode` | Confidence: `Fast`, `Balanced`, `Detailed` | `Balanced` |
+| `--device` | `cuda` or `cpu` | `None` (Auto) |
+| `--rerun` | Force re-processing; overwrite DB records | `False` |
+| `--doc-type` | Category for DB record | `Historical_Manuscript` |
 
-### 📝 Example Execution Output
+#### 📝 Example Execution Output
 
-When running the CLI, the engine logs the model initialization, the batch-by-batch transcription progress, and a final performance summary:
-
+**Standard Pipeline Run (with Identity Guard skipping):**
 ```text
-2026-05-06 12:11:01,040 - htr_core - INFO - Loading Recognition Model (Kansallisarkisto/estonian-large-handwritten)...
-2026-05-06 12:11:07,710 - htr_core - INFO - SUCCESS: Dynamic quantization (int8) applied.
-[*] Processing image: Estonia.jpg...
-2026-05-06 12:11:07,712 - htr_core - INFO - Starting detection on image 1000x519...
-2026-05-06 12:11:08,537 - htr_core - INFO - Detection completed in 0.825s. Found 24 lines.
-2026-05-06 12:11:08,538 - htr_core - INFO - Starting transcription: 24 lines across 24 batches (Batch Size: 1)
-2026-05-06 12:11:09,088 - htr_core - INFO -   -> Batch 1/24 processed in 0.550s
+[*] Connecting to ArchXAI PostgreSQL database via .env config...
+[+] Database connection successful.
+
+>>> Processing: page_01.jpg
+[S] Image already processed. Skipping AI inference.
+```
+
+**Forcing Re-processing with `--rerun`:**
+```text
+[*] Connecting to ArchXAI PostgreSQL database via .env config...
+[+] Database connection successful.
+
+==================================================
+PROCESSING PIPELINE START
+==================================================
+>>> Processing: Estonia.jpg
+2026-05-08 08:08:51,635 - htr_core.db - INFO - Cleared previous data for hash 6439d92026...
+[*] --rerun active: Cleared previous records for Estonia.jpg
+2026-05-08 08:08:52,444 - htr_core - INFO - Detection completed in 0.792s. Found 24 lines.
 ...
-2026-05-06 12:11:31,251 - htr_core - INFO -   -> Batch 24/24 processed in 0.420s
-2026-05-06 12:11:31,251 - htr_core - INFO - ==================================================
-2026-05-06 12:11:31,251 - htr_core - INFO - PERFORMANCE REPORT
-2026-05-06 12:11:31,252 - htr_core - INFO - Total Time:        23.541s
-2026-05-06 12:11:31,252 - htr_core - INFO -   - Detection:     0.825s (3.5%)
-2026-05-06 12:11:31,252 - htr_core - INFO -   - Recognition:   22.714s (96.5%)
-2026-05-06 12:11:31,252 - htr_core - INFO - Lines per second:  1.06 lines/s
-2026-05-06 12:11:31,252 - htr_core - INFO - ==================================================
-========================================
-TRANSCRIPTION RESULTS (Estonian)
-========================================
-01. 16 juunil
-02. Jõudsime töötada lõunani, kui hahtus jälle sadama. Kõik tulid koji peale
-03. ajatööliste, kes jäid tomateid istutama. Olen peaaegu paljute jalgadega, s.t. et
-04. paljuste jalgadi otsas on hätlesed hingad, ühel kingul on hõlg tõisti,
-05. kopärast ei saa suhti jalga panna. Sõnis palju jalu ei sain leiba, on niiudel külm.
-06. Iga neil hätlised kingidul Sonja anna ja säärtle on külm. Olen hakanud läbi-
-07. ma. Kui ometi lahto sõnjemaks, et saaks häda palja jalu-
+2026-05-08 08:09:14,526 - htr_core - INFO - PERFORMANCE REPORT
+2026-05-08 08:09:14,526 - htr_core - INFO - Total Time:        22.875s
+2026-05-08 08:09:14,526 - htr_core - INFO - Lines per second:  1.09 lines/s
+[+] Successfully processed: Estonia.jpg
 ```
 
 ### Option B: Python Library Integration
@@ -162,19 +125,15 @@ TRANSCRIPTION RESULTS (Estonian)
 from htr_core import HTRStandaloneProcessor
 from PIL import Image
 
-# Initialize the processor
-# On CPU, the engine automatically optimizes thread count and batch size
-processor = HTRStandaloneProcessor(language="Finnish", device="cpu")
+# Initialize processor (Auto-optimizes threads and batch size based on device)
+processor = HTRStandaloneProcessor(language="Finnish", device="cuda")
 
-# Load your image
-img = Image.open("document_page.jpg").convert("RGB")
-
-# Process and get results
+# Load and process
+img = Image.open("document.jpg").convert("RGB")
 results = processor.process(img)
 
-# Access transcription data
 for line in results:
-    print(f"Line {line.line_number}: {line.text}")
+    print(f"Line {line.line_number} [{line.bbox}]: {line.text}")
 ```
 
 ---
@@ -185,20 +144,23 @@ for line in results:
 htr-core/
 ├── pyproject.toml          # Package metadata and dependencies
 ├── README.md               # Project documentation
-├── cli.py                  # CLI wrapper for the core engine
+├── cli.py                  # Async orchestrator and CLI wrapper
 └── htr_core/               # Core library source code
     ├── __init__.py         # Package entry point
-    └── core.py             # Main HTR processing and model logic
+    ├── core.py             # HTR Engine, Model Logic, and Graph Ordering
+    └── database.py         # Asyncpg Handler & Identity Guard logic
 ```
 
 ## ⚙️ Technical Specifications
 
-- **Line Detection**: Powered by `RFDETRSeg2XLarge`.
-- **Transcription**: Powered by `VisionEncoderDecoderModel` (TrOCR).
-- **CPU Parallelism**: Uses a capped thread pool (max 16) to prevent context-switching overhead on virtualized hardware.
-- **Memory Management**: Employs `torch.inference_mode()` and dynamic int8 quantization to fit within limited RAM environments (e.g., 12GB).
-- **Standardization**: All input images are normalized to $1024 \times 192$ pixels.
-- **Positional Interpolation**: Custom patches are applied to the ViT embeddings to allow the model to handle rectangular images without distortion.
+- **Line Detection**: `RFDETRSeg2XLarge` (DINOv2 Backbone).
+- **Transcription**: `VisionEncoderDecoderModel` (TrOCR).
+- **Database Backend**: PostgreSQL 18-alpine (via `db-core` Docker).
+- **Concurrency**: Hybrid Async I/O (DB) and Synchronous compute (PyTorch).
+- **CPU Parallelism**: Capped at 32 threads for virtualized hardware optimization.
+- **Memory Management**: Employs `torch.inference_mode()` and dynamic `qint8` quantization.
+- **Positional Interpolation**: ViT embedding patches applied to handle non-square aspect ratios.
 
 ## 📜 License
 [Specify your license, e.g., MIT]
+```
