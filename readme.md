@@ -32,7 +32,7 @@ The engine is designed to be hardware-agnostic and can be integrated into CLI to
 
 ### 2. Install HTR Core
 ```bash
-git clone (https://github.com/archxai/htr-core)
+git clone https://github.com/archxai/htr-core
 cd htr-core
 pip install -e .
 ```
