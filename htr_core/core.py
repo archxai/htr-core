@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from huggingface_hub import hf_hub_download
 from transformers import TrOCRProcessor, VisionEncoderDecoderModel
@@ -43,6 +44,8 @@ class LineResult(BaseModel):
     line_number: int = Field(..., description="The sequential number of the line")
     text: str = Field(..., description="The transcribed text content")
     bbox: Tuple[int, int, int, int] = Field(..., description="Bounding box in (x_min, y_min, x_max, y_max) format")
+    detection_confidence: float = Field(..., description="Confidence score of the detection phase (0.0-1.0)")
+    recognition_confidence: float = Field(..., description="Confidence score of the transcription phase (0.0-1.0)")
 
 # --- CONSTANTS & GLOBALS ---
 
@@ -217,8 +220,15 @@ class HTRStandaloneProcessor:
             
             self.rec_model, self.processor = _MODEL_CACHE["rec"][self.language_repo]
 
-    def process(self, image: Union[Image.Image, np.ndarray]) -> List[LineResult]:
-        """Executes the full HTR pipeline: Detection -> Ordering -> Recognition."""
+    def process(self, image: Union[Image.Image, np.ndarray]) -> Tuple[List[LineResult], float]:
+        """
+        Executes the full HTR pipeline: Detection -> Ordering -> Recognition.
+        
+        Returns:
+            A tuple containing:
+            - List[LineResult]: The transcribed lines with metadata.
+            - float: The overall average recognition confidence for the entire image.
+        """
         total_start = time.perf_counter()
         
         try:
@@ -238,25 +248,33 @@ class HTRStandaloneProcessor:
             detections = self.det_model.predict(det_tensor, threshold=self.conf_threshold)
             class_ids = np.asarray(getattr(detections, "class_id", []))
             masks = getattr(detections, "mask", None)
+            scores = np.asarray(getattr(detections, "scores", []))
             
             if masks is None or class_ids.size == 0: 
                 logger.info("No text lines detected.")
-                return []
+                return [], 0.0
 
             line_mask_indices = np.where(class_ids >= 2)[0]
             raw_lines = []
             for i in line_mask_indices:
                 m_resized = cv2.resize(masks[i].astype(np.uint8), (w, h))
                 contours, _ = cv2.findContours(m_resized, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                
+                det_conf = float(scores[i]) if scores.size > 0 else 0.0
+                
                 for cnt in contours:
                     if len(cnt) >= 3:
                         poly = cnt.squeeze().tolist()
                         x, y, lw, lh = cv2.boundingRect(cnt)
-                        raw_lines.append({"polygon": poly, "bbox": (x, y, x + lw, y + lh)})
+                        raw_lines.append({
+                            "polygon": poly, 
+                            "bbox": (x, y, x + lw, y + lh),
+                            "detection_confidence": det_conf
+                        })
 
             if not raw_lines: 
                 logger.info("No valid text line contours found.")
-                return []
+                return [], 0.0
 
             ordered_indices = self.orderer.order([r["bbox"] for r in raw_lines])
             det_end = time.perf_counter()
@@ -283,20 +301,57 @@ class HTRStandaloneProcessor:
                         batch_images.append(Image.fromarray(cropped))
                     
                     inputs = self.processor(batch_images, return_tensors="pt", padding=True).pixel_values.to(self.device, torch.float32)
-                    generated_ids = self.rec_model.generate(inputs, max_new_tokens=128, use_cache=True)
+                    
+                    outputs = self.rec_model.generate(
+                        inputs, 
+                        max_new_tokens=128, 
+                        use_cache=True, 
+                        return_dict_in_generate=True, 
+                        output_scores=True
+                    )
+                    
+                    generated_ids = outputs.sequences
+                    scores_tuple = outputs.scores
                     texts = self.processor.batch_decode(generated_ids, skip_special_tokens=True)
                     
+                    # Calculate batch-level recognition confidence
+                    batch_rec_confidences = []
+                    current_batch_size = len(texts)
+                    eos_token_id = self.rec_model.config.eos_token_id
+
+                    for b in range(current_batch_size):
+                        token_probs = []
+                        max_steps = min(len(scores_tuple), generated_ids.shape[1] - 1)
+                        
+                        for t in range(max_steps):
+                            token_id = generated_ids[b, t+1]
+                            if token_id == eos_token_id:
+                                break
+                                
+                            logits = scores_tuple[t][b]
+                            prob = F.softmax(logits, dim=-1)[token_id].item()
+                            token_probs.append(prob)
+                        
+                        avg_token_prob = float(np.mean(token_probs)) if token_probs else 0.0
+                        batch_rec_confidences.append(avg_token_prob)
+
+                    batch_avg_conf = float(np.mean(batch_rec_confidences)) if batch_rec_confidences else 0.0
+
                     for j, text in enumerate(texts):
                         global_line_num = i + j + 1
                         original_idx = batch_idx_list[j]
+                        line_meta = raw_lines[original_idx]
+                        
                         final_results.append(LineResult(
                             line_number=global_line_num, 
                             text=text.strip() or "[no text]", 
-                            bbox=raw_lines[original_idx]["bbox"]
+                            bbox=line_meta["bbox"],
+                            detection_confidence=line_meta["detection_confidence"],
+                            recognition_confidence=batch_rec_confidences[j]
                         ))
                     
                     batch_end = time.perf_counter()                
-                    logger.info(f"  -> Batch {batch_num}/{total_batches} processed in {batch_end - batch_start:.3f}s")
+                    logger.info(f"  -> Batch {batch_num}/{total_batches} processed in {batch_end - batch_start:.3f}s (Avg Rec Conf: {batch_avg_conf:.3f})")
 
             rec_end = time.perf_counter()
             total_end = time.perf_counter()
@@ -305,16 +360,19 @@ class HTRStandaloneProcessor:
             total_duration = total_end - total_start
             det_duration = det_end - det_start
             rec_duration = rec_end - rec_start
+            overall_rec_conf = np.mean([r.recognition_confidence for r in final_results]) if final_results else 0.0
             
             logger.info("="*50)
             logger.info(f"PERFORMANCE REPORT")
             logger.info(f"Total Time:        {total_duration:.3f}s")
             logger.info(f"  - Detection:     {det_duration:.3f}s ({ (det_duration/total_duration)*100:.1f}%)")
             logger.info(f"  - Recognition:   {rec_duration:.3f}s ({ (rec_duration/total_duration)*100:.1f}%)")
+            logger.info(f"  - Avg Rec Conf:  {overall_rec_conf:.3f}")
             logger.info(f"Lines per second:  {len(final_results) / rec_duration:.2f} lines/s")
             logger.info("="*50)
 
-            return final_results
+            # CHANGED: Returning both results and the aggregate confidence score
+            return final_results, float(overall_rec_conf)
 
         except Exception as e:
             logger.error(f"Inference pipeline failed: {e}")

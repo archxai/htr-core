@@ -95,7 +95,6 @@ async def run_pipeline(args):
         try:
             # --- STEP 0: IDENTITY GUARD (Pre-AI Check) ---
             # Calculate SHA256 hash immediately to verify if this image exists in the DB.
-            # This prevents wasting expensive GPU cycles on previously processed files.
             file_hash = db._calculate_sha256(str(img_path))
 
             if db.is_available and not args.rerun:
@@ -103,22 +102,19 @@ async def run_pipeline(args):
                 if existing_text:
                     print(f"[S] Image already processed. Skipping AI inference.")
                     print(f"    Below text (first 200 chars) found in db. (Use --rerun to force re-processing)")
-                    print(f"    {existing_text[:200]}...") # Show a snippet of the existing transcription
+                    print(f"    {existing_text[:200]}...") 
                     skipped_count += 1
-                    continue # Jump to next image immediately
+                    continue 
                 else:
                     print(f"[*] No existing record found in DB for this image. Proceeding with AI inference.")  
                     
 
             # --- STEP A: RERUN PURGE ---
-            # If --rerun is active, we delete previous results for this image 
-            # to ensure a clean overwrite of the transcription.
             if args.rerun and db.is_available:
                 await db.clear_image_data(file_hash)
                 print(f"[*] --rerun active: Cleared previous records for {img_path.name}")
 
             # --- STEP B: DATABASE SETUP ---
-            # Register the document and image if the DB is available.
             if db.is_available:
                 try:
                     db_init = await db.initialize_document(
@@ -134,31 +130,32 @@ async def run_pipeline(args):
             # --- STEP C: AI PROCESSING ---
             # Only reaches this point if: (Image NOT in DB) OR (--rerun is True).
             img = Image.open(img_path).convert("RGB")
-            # Inference is a blocking call to utilize GPU/CPU effectively.
-            results = processor.process(img)
+            
+            # UPDATED: process() now returns both the line results AND the overall confidence score
+            results, avg_conf = processor.process(img)
 
             # --- STEP D: PERSISTENCE ---
-            # Save AI results to the PostgreSQL database.
+            # Save AI results and aggregate confidence to the PostgreSQL database.
             if doc_id and pic_id and db.is_available:
                 try:
+                    # UPDATED: Added confidence_score=avg_conf to the call
                     await db.save_htr_results(
                         doc_id=doc_id, 
                         pic_id=pic_id, 
                         results=results, 
                         lang=args.lang.lower(), 
-                        model_ver="TrOCR-v1-Production"
+                        model_ver="TrOCR-v1-Production",
+                        confidence_score=avg_conf
                     )
                     await db.update_status(doc_id, "Completed", stage="Finished")
                 except HTRDatabaseError as e:
                     logger.error(f"Failed to save results to DB for {img_path.name}: {e}")
 
             # --- STEP E: LOCAL FILE EXPORT ---
-            # Optional: Save results to a local .txt file for quick verification.
             if args.output_dir:
                 out_dir = Path(args.output_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 
-                # Format results as a numbered list for readability
                 full_text = "\n".join([f"{r.line_number:02d}. {r.text}" for r in results])
                 output_file = out_dir / f"{img_path.stem}.txt"
                 output_file.write_text(full_text, encoding="utf-8")
@@ -169,7 +166,6 @@ async def run_pipeline(args):
         except (HTRInferenceError, Exception) as e:
             fail_count += 1
             logger.error(f"[-] Failed to process {img_path.name}: {e}")
-            # Log the crash to the database for auditing purposes
             if doc_id and db.is_available:
                 await db.update_status(doc_id, "Error", stage="Crash", error=str(e))
             logger.debug(traceback.format_exc())
@@ -186,7 +182,6 @@ async def run_pipeline(args):
         print(f" Local results saved to: {args.output_dir}")
     print("="*50 + "\n")
     
-    # Close connection pool gracefully
     await db.disconnect()
 
 def main():
@@ -199,10 +194,8 @@ def main():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     
-    # Positional argument: file or directory
     parser.add_argument("input", help="Path to a single image file or a folder containing images")
     
-    # Language selection
     lang_choices = [l.capitalize() for l in LANGUAGE_MAP.keys()]
     parser.add_argument(
         "--lang", 
@@ -211,7 +204,6 @@ def main():
         help=f"Target language for transcription. Choices: {', '.join(lang_choices)}"
     )
     
-    # Inference sensitivity mode
     parser.add_argument(
         "--mode", 
         choices=["Fast", "Balanced", "Detailed"], 
@@ -219,27 +211,23 @@ def main():
         help="Confidence threshold mode. 'Detailed' is most sensitive."
     )
     
-    # Hardware acceleration
     parser.add_argument(
         "--device", 
         default=None, 
         help="Compute device: 'cuda' or 'cpu'. If omitted, auto-detects."
     )
     
-    # Local file output
     parser.add_argument(
         "--output-dir", 
         help="Optional: Directory to save transcription .txt files locally"
     )
     
-    # Document classification
     parser.add_argument(
         "--doc-type", 
         default="Historical_Manuscript", 
         help="The document type category to be stored in the database"
     )
 
-    # RERUN FLAG: Bypasses Identity Guard and overwrites existing data
     parser.add_argument(
         "--rerun", 
         action="store_true", 
@@ -248,7 +236,6 @@ def main():
 
     args = parser.parse_args()
 
-    # Initialize and run the async pipeline
     try:
         asyncio.run(run_pipeline(args))
     except KeyboardInterrupt:
