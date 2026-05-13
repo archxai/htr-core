@@ -4,39 +4,60 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "htr-core"
-version = "0.1.0"
-description = "High-performance Core engine for Handwritten Text Recognition using RF-DETR and TrOCR"
+version = "0.2.0"
+description = "High-performance Core engine for Handwritten Text Recognition using RF-DETR and TrOCR, with integrated API and Database support"
 readme = "readme.md"
-requires-python = ">=3.10" # Recommended 3.10+ for optimal typing support and performance
+requires-python = ">=3.10"
+
 dependencies = [
-    "transformers",
-    "opencv-python-headless", # Headless version is optimal for Docker/Server environments
-    "numpy",
-    "Pillow",
-    "huggingface-hub",
-    "shapely",
+    # --- AI & Machine Learning ---
     "torch",
     "torchvision",
-    "rfdetr",
-    "asyncpg",                # REQUIRED: For asynchronous database connectivity (database.py)
-    "pydantic>=2.0",          # REQUIRED: For strict data validation (core.py)
-    "python-dotenv",          # REQUIRED: For environment variable management (database.py)
-    "optimum",                # RECOMMENDED: Enables BetterTransformer optimization (core.py)
+    "transformers",
     "accelerate",
+    "optimum",                # Enables BetterTransformer optimization
+    "rfdetr",                 # Custom detection model
+    "huggingface-hub",
+    
+    # --- Image Processing ---
+    "numpy",
+    "Pillow",
+    "opencv-python-headless", # Optimal for Docker/Server environments (no GUI dependencies)
+    
+    # --- Data Validation & Management ---
+    "pydantic>=2.0",          # Strict type validation for LineResult and API models
+    "python-dotenv",          # Environment variable management for DB secrets
+    
+    # --- Database ---
+    "asyncpg",                # Asynchronous PostgreSQL driver
+    
+    # --- Web API & Server ---
+    "fastapi",                # Web framework for the API layer
+    "uvicorn",                # ASGI server to run the API
+    "python-multipart",       # REQUIRED: To handle file uploads in FastAPI (UploadFile)
 ]
 
 [project.optional-dependencies]
-# Development tools for testing and linting
+# Development tools for testing, linting, and type checking
 dev = [
     "pytest",
+    "pytest-asyncio",        # Required for testing async code
     "black",
     "isort",
+    "mypy",                  # Static type checking
+    "httpx",                 # For testing FastAPI endpoints
 ]
 
 [project.urls]
 Homepage = "https://github.com/archxai/htr-core"
 
-# THIS SECTION RESOLVES THE "Multiple top-level packages" ERROR
-# It forces setuptools to only include the htr_core package
 [tool.setuptools.packages.find]
+# Ensures that only the htr_core package is installed, preventing top-level pollution
 include = ["htr_core*"]
+
+[tool.black]
+line-length = 88
+target-version = ['py310']
+
+[tool.isort]
+profile = "black"
