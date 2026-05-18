@@ -58,21 +58,35 @@ class AsyncArchXAIDatabaseHandler:
             sha256.update(file_path_or_bytes)
         return sha256.hexdigest()
 
-    async def get_transcription_by_hash(self, file_hash: str) -> Optional[str]:
-        """Hakee jo olemassa olevan transkription kuvan hashin perusteella."""
+    async def get_transcription(self, file_hash: str, model_version: Optional[str] = None) -> Optional[str]:
+        """
+        Hakee transkription kuvan hashin perusteella.
+        Jos model_version on annettu, hakee vain kyseisen mallin version.
+        """
         if not self.pool: return None
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                '''SELECT t."raw_text" FROM "Texts" t 
-                   JOIN "Pictures" p ON t."picture_id" = p."picture_id" 
-                   WHERE p."sha256_hash" = $1''', file_hash
-            )
+            if model_version:
+                # Hae vain tietyn malliversion tulos tälle kuvalle
+                row = await conn.fetchrow(
+                    '''SELECT t."raw_text" FROM "Texts" t 
+                       JOIN "Pictures" p ON t."picture_id" = p."picture_id" 
+                       WHERE p."sha256_hash" = $1 AND t."model_version" = $2''', 
+                    file_hash, model_version
+                )
+            else:
+                # Hae mikä tahansa olemassa oleva tulos
+                row = await conn.fetchrow(
+                    '''SELECT t."raw_text" FROM "Texts" t 
+                       JOIN "Pictures" p ON t."picture_id" = p."picture_id" 
+                       WHERE p."sha256_hash" = $1''', 
+                    file_hash
+                )
             return row["raw_text"] if row else None
 
     async def initialize_document(self, doc_type: str, storage_key: str, file_hash: str) -> Tuple[int, int]:
         """
         Alustaa dokumentin ja kuvan tietokannassa.
-        HUOM: storage_key on nyt oikea parametri, jota service.py käyttää.
+        storage_key on MinIO-objektin avain.
         """
         if not self.pool: return None, None
         async with self.pool.acquire() as conn:
@@ -84,7 +98,6 @@ class AsyncArchXAIDatabaseHandler:
                 )
                 
                 # 2. Luo kuva (tai päivitä yhteys dokumenttiin, jos hash on jo olemassa)
-                # Tallennettaan MinIO-avain "file_path" -kenttään
                 pic_id = await conn.fetchval(
                     '''INSERT INTO "Pictures" ("document_id", "sha256_hash", "file_path") 
                        VALUES ($1, $2, $3) 
@@ -152,16 +165,44 @@ class AsyncArchXAIDatabaseHandler:
         """
         if not self.pool: return None
         async with self.pool.acquire() as conn:
+            # 1. Haetaan storage_key ennen poistamista
             row = await conn.fetchrow('SELECT "file_path" FROM "Pictures" WHERE "sha256_hash" = $1', file_hash)
             storage_key = row["file_path"] if row else None
             
             async with conn.transaction():
+                # Haetaan pic_id ja doc_id poistamisia varten
                 pic_row = await conn.fetchrow('SELECT "picture_id", "document_id" FROM "Pictures" WHERE "sha256_hash" = $1', file_hash)
+                
                 if pic_row:
                     pic_id = pic_row["picture_id"]
                     doc_id = pic_row["document_id"]
+                    
+                    # Poistetaan lapsielementit
                     await conn.execute('DELETE FROM "Texts" WHERE "picture_id" = $1', pic_id)
                     await conn.execute('DELETE FROM "Processing_Status" WHERE "document_id" = $1', doc_id)
                     await conn.execute('DELETE FROM "Pictures" WHERE "picture_id" = $1', pic_id)
                     
+                    # Poistetaan isäntä (Dokumentti)
+                    await conn.execute('DELETE FROM "Documents" WHERE "document_id" = $1', doc_id)
+                    
             return storage_key
+
+    async def purge_orphaned_documents(self) -> int:
+        """
+        Etsii ja poistaa kaikki dokumentit, joilla ei ole yhtäkään 
+        liitettyä kuvaa (Pictures). Palauttaa poistettujen määrän.
+        """
+        if not self.pool: return 0
+        async with self.pool.acquire() as conn:
+            # Poistetaan dokumentit, joita ei löydy Pictures-taulusta
+            result = await conn.execute(
+                '''DELETE FROM "Documents" 
+                   WHERE "document_id" NOT IN (SELECT "document_id" FROM "Pictures")'''
+            )
+            # Palautetaan poistettujen rivien määrä (parseataan Postgresin vastausviestistä)
+            if result and "DELETE" in result:
+                try:
+                    return int(result.split(" DELETE ")[1].split(" ")[0])
+                except (ValueError, IndexError):
+                    return 0
+            return 0

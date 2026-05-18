@@ -159,6 +159,32 @@ class HTRStandaloneProcessor:
                 _MODEL_CACHE["rec"][self.language_repo] = (model, processor)
             self.rec_model, self.processor = _MODEL_CACHE["rec"][self.language_repo]
 
+    def get_model_metadata(self) -> Dict[str, Any]:
+        """
+        Hakee mallin identifioivat tiedot Hugging Face -konfiguraatiosta.
+        """
+        if not hasattr(self, 'rec_model'):
+            return {"model_version": "unknown", "model_name": "unknown"}
+            
+        config = self.rec_model.config
+        
+        # _name_or_path sisältää yleensä repo-ID:n (esim. 'Kansallisarkisto/multicentury-htr-model')
+        model_id = getattr(config, "_name_or_path", "unknown_model")
+        
+        # Arkkitehtuuri (esim. 'VisionEncoderDecoderModel')
+        arch = getattr(config, "architectures", ["unknown"])[0]
+        
+        # Transformers-versio, jolla malli on tallennettu
+        tf_version = getattr(config, "transformers_version", "unknown")
+        
+        return {
+            "model_id": model_id,
+            "architecture": arch,
+            "transformers_version": tf_version,
+            # Luodaan kompakti merkkijono tietokantaa varten
+            "version_string": f"{model_id}@{tf_version}" 
+        }
+
     def process(self, image: Image.Image) -> Tuple[List[LineResult], float, Dict[str, float]]:
         total_start = time.perf_counter()
         final_results: List[LineResult] = []
