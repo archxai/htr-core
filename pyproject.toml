@@ -19,6 +19,9 @@ dependencies = [
     "rfdetr",                 # Custom detection model
     "huggingface-hub",
     
+    # --- Minio storage ---
+    "minio",
+
     # --- Image Processing ---
     "numpy",
     "Pillow",

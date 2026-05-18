@@ -82,7 +82,11 @@ async def run_pipeline(args):
                     full_text = "\n".join([f"{i+1:02d}. {l['text']}" for i, l in enumerate(lines)])
                     (out_dir / f"{img_path.stem}.txt").write_text(full_text, encoding="utf-8")
 
-                print(f"[+] Successfully processed: {img_path.name}")
+                storage_key = result.get("storage_key")
+                if storage_key:
+                    print(f"[+] Successfully processed: {img_path.name} (Stored as: {storage_key})")
+                else:
+                    print(f"[+] Successfully processed: {img_path.name}")
                 success_count += 1
 
         except Exception as e:
