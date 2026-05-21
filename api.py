@@ -1,31 +1,109 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Query, Request
 from htr_core.service import HTRService
+from htr_core.core import LANGUAGE_MAP
 from contextlib import asynccontextmanager
+from typing import Dict, Any
+from enum import Enum
+
+# 1. Define an Enum for supported languages to create a dropdown in Swagger UI
+class HTRLanguage(str, Enum):
+    Finnish = "Finnish"
+    Estonian = "Estonian"
+    Swedish = "Swedish"
+    Latvian = "Latvian"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Alusta palvelu
-    service = HTRService(language="Finnish")
-    await service.start()
-    app.state.htr_service = service
+    # Initialize a registry to hold services for different languages
+    app.state.htr_services: Dict[str, HTRService] = {}
+    
     yield
-    # Lopeta palvelu
-    await service.stop()
+    
+    # Shutdown: Gracefully close connections for all initialized language services
+    for lang, service in app.state.htr_services.items():
+        await service.stop()
+        print(f"HTR Service for {lang} stopped.")
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    title="ArchXAI HTR API Service", 
+    description="Handwritten Text Recognition API for historical manuscripts",
+    lifespan=lifespan
+)
 
-@app.post("/process")
-async def process_image(file: UploadFile = File(...)):
-    service: HTRService = app.state.htr_service
+async def get_htr_service(
+    request: Request, 
+    lang: HTRLanguage = Query(HTRLanguage.Finnish, description="Select the language of the text")
+) -> HTRService:
+    """
+    Dependency that returns the HTRService for the requested language.
+    If the service for the language isn't loaded yet, it initializes it.
+    """
+    # Convert Enum value to lowercase to match LANGUAGE_MAP keys
+    lang_key = lang.value.lower()
+    
+    # Check if the service for this language is already in the cache
+    if lang_key not in request.app.state.htr_services:
+        try:
+            # Initialize the service for this specific language
+            service = HTRService(language=lang_key)
+            await service.start()
+            request.app.state.htr_services[lang_key] = service
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to initialize HTR service for {lang.value}: {str(e)}")
+
+    return request.app.state.htr_services[lang_key]
+
+@app.post("/process", response_model=Dict[str, Any])
+async def process_image(
+    file: UploadFile = File(...),
+    lang: HTRLanguage = Query(HTRLanguage.Finnish, description="Language of the text"),
+    doc_type: str = Query("Historical_Manuscript", description="Document category for database"),
+    rerun: bool = Query(False, description="Force re-process: delete previous DB and MinIO data"),
+    alternative: bool = Query(False, description="Allow storing new results for the same image using a different model version"),
+    service: HTRService = Depends(get_htr_service)
+):
+    """
+    Processes an image through the full HTR pipeline:
+    1. Calculates file hash and checks if already processed.
+    2. Uploads the image to MinIO storage.
+    3. Performs line detection and text recognition.
+    4. Persists results into the PostgreSQL database.
+    """
     img_bytes = await file.read()
     
+    if not img_bytes:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty")
+
     try:
-        result = await service.process_image(image_input=img_bytes)
-        if result["status"] == "skipped":
-            return {"message": "Already exists", "text": result["text"]}
+        result = await service.process_image(
+            image_input=img_bytes,
+            doc_type=doc_type,
+            rerun=rerun,
+            alternative=alternative
+        )
         return result
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
+
+@app.get("/health")
+async def health_check(request: Request):
+    """
+    Checks the health of the API and the status of loaded language services.
+    """
+    services_status = {
+        lang: service.db.is_available 
+        for lang, service in request.app.state.htr_services.items()
+    }
+    
+    return {
+        "status": "online",
+        "loaded_languages": list(services_status.keys()),
+        "database_connections": services_status,
+        "total_services_loaded": len(services_status)
+    }
 
 if __name__ == "__main__":
     import uvicorn

@@ -45,24 +45,26 @@ To unlock the **Identity Guard**, **Alternative Processing**, and **MinIO Storag
 The infrastructure is provided as a Dockerized solution including **PostgreSQL 18**, **MinIO (S3)**, and **Adminer**.
 
 1. Clone the infrastructure repository: [github.com/archxai/db-core](https://github.com/archxai/db-core).
-2. Run `docker-compose up -d`.
-3. Access the Adminer DB GUI via `http://localhost:8080` and the MinIO Console via `http://localhost:9001`.
+2. Run `docker compose up -d`. If you wan't to see the container logs in console directly, run without `-d`. Build if needed with `docker compose up --build` 
+3. Access the Adminer DB GUI via `http://localhost:8080` and the MinIO Console via `http://localhost:9001`. Or **replace the localhost** with your server true/internal IP. For example `http://192.168.35.130/9001 `
 
 ### 4. Environment Configuration
-Create a `.env` file in the `htr-core` root to connect the engine to the infrastructure:
+There should be a `.env` file in the `htr-core` root with the following content to connect the engine to the db-core storate infrastructure (postgres + minio). If not create it:
 ```env
 # Database Configuration
+# Note that these credentials are for development purposes only. In production, use environment variables or a secrets manager to store sensitive information securely.
 DB_HOST=localhost
 DB_PORT=5432
 DB_NAME=archxai_db
 DB_USER=archxai_user
 DB_PASS=archxai_pass123
 
-# MinIO Configuration
-MINIO_ENDPOINT=localhost:9000
+# --- MinIO Configuration ---
 MINIO_ROOT_USER=archxai_admin
 MINIO_ROOT_PASSWORD=archxai_secure_password_123
-MINIO_BUCKET=archxai-images
+MINIO_DATA_PATH=./minio_data
+MINIO_ENDPOINT=localhost:9000     
+MINIO_BUCKET=archxai-images      
 
 # App Settings
 LOG_LEVEL=INFO
@@ -116,7 +118,63 @@ python cli.py /path/to/images/ --lang Finnish --device cpu --output-dir ./result
 [+] Successfully processed: Latvia.jpg (Stored as: 35906b9f...jpg)
 ```
 
-### Option B: Python Library Integration
+### Option B: API Server (FastAPI)
+The FastAPI server provides a RESTful interface to the HTR engine with automatic documentation, language selection, and all pipeline features. The same features than in command line are usable also via API.
+
+#### 🚀 Starting the API Server
+```bash
+# Activate your Python environment
+cd htr-core
+
+# Start the server
+python api.py
+```
+
+The server will start on `http://0.0.0.0:8081` by default.
+
+#### 🌐 Accessing the Interactive Documentation
+Once the server is running, visit the auto-generated interactive API documentation at:
+
+**Swagger UI**: `http://localhost:8081/docs` or again `http://youripaddress/8081/docs`
+
+This interactive interface allows you to:
+- View all available endpoints (`/process`, `/health`)
+- See parameter descriptions and examples
+- Test the API directly from your browser
+- Download the API specification in OpenAPI format
+
+#### 📝 Example API Requests
+
+**Process an image (Finnish language, default settings):**
+```bash
+curl -X 'POST' \
+  'http://localhost:8081/process' \
+  -H 'accept: application/json' \
+  -F 'file=@document.jpg'
+```
+
+**Process an image with specific options:**
+```bash
+curl -X 'POST' \
+  'http://localhost:8081/process?lang=Estonian&doc_type=Church_Record&rerun=true' \
+  -H 'accept: application/json' \
+  -F 'file=@document.jpg'
+```
+
+**Check server health:**
+```bash
+curl -X 'GET' 'http://localhost:8081/health' -H 'accept: application/json'
+```
+
+**Key API Query Parameters:**
+| Parameter | Description | Default |
+| :--- | :--- | :--- |
+| `lang` | Language of the text (`Finnish`, `Swedish`, `Estonian`, `Latvian`) | `Finnish` |
+| `doc_type` | Document category for database | `Historical_Manuscript` |
+| `rerun` | Force re-process: deletes previous DB and MinIO data | `false` |
+| `alternative` | Allow storing new results for the same image using a different model version | `false` |
+
+### Option C: Python Library Integration
 ```python
 from htr_core.service import HTRService
 import asyncio
@@ -144,6 +202,7 @@ htr-core/
 ├── pyproject.toml          # Package metadata and dependencies
 ├── README.md               # Project documentation
 ├── cli.py                  # Async orchestrator and CLI wrapper
+├── api.py                  # FastAPI server with interactive docs
 └── htr_core/               # Core library source code
     ├── __init__.py         # Package entry point
     ├── core.py             # HTR Engine, Model Logic, and Graph Ordering

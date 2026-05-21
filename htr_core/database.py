@@ -7,13 +7,13 @@ from dotenv import load_dotenv
 import asyncpg
 from .exceptions import HTRDatabaseError
 
-# Ladataan .env-muuttujat
+# Load .env variables
 load_dotenv()
 logger = logging.getLogger("htr_core.db")
 
 class AsyncArchXAIDatabaseHandler:
     def __init__(self):
-        # Konfiguraatio .env-tiedostosi mukaan
+        # Configuration based on your .env file
         self.host = os.getenv("DB_HOST", "localhost")
         self.port = int(os.getenv("DB_PORT", 5432))
         self.dbname = os.getenv("DB_NAME", "archxai_db")
@@ -24,7 +24,7 @@ class AsyncArchXAIDatabaseHandler:
         self.is_available = False
 
     async def connect(self):
-        """Luo yhteyspoolin PostgreSQL-tietokantaan."""
+        """Creates a connection pool to the PostgreSQL database."""
         try:
             self.pool = await asyncpg.create_pool(
                 user=self.user, 
@@ -42,13 +42,13 @@ class AsyncArchXAIDatabaseHandler:
             raise HTRDatabaseError(f"DB connection failed: {e}")
 
     async def disconnect(self):
-        """Sulkee yhteyspoolin."""
+        """Closes the connection pool."""
         if self.pool: 
             await self.pool.close()
             logger.info("Database connection pool closed.")
 
     def _calculate_sha256(self, file_path_or_bytes: Union[str, Path, bytes]) -> str:
-        """Laskee tiedoston tai tavuvirran SHA256-hashin duplikaattien estämiseksi."""
+        """Calculates the SHA256 hash of a file or byte stream to prevent duplicates."""
         sha256 = hashlib.sha256()
         if isinstance(file_path_or_bytes, (str, Path)):
             with open(file_path_or_bytes, "rb") as f:
@@ -60,13 +60,13 @@ class AsyncArchXAIDatabaseHandler:
 
     async def get_transcription(self, file_hash: str, model_version: Optional[str] = None) -> Optional[str]:
         """
-        Hakee transkription kuvan hashin perusteella.
-        Jos model_version on annettu, hakee vain kyseisen mallin version.
+        Retrieves the transcription based on the image hash.
+        If model_version is provided, it fetches only the version for that specific model.
         """
         if not self.pool: return None
         async with self.pool.acquire() as conn:
             if model_version:
-                # Hae vain tietyn malliversion tulos tälle kuvalle
+                # Retrieve result only for a specific model version for this image
                 row = await conn.fetchrow(
                     '''SELECT t."raw_text" FROM "Texts" t 
                        JOIN "Pictures" p ON t."picture_id" = p."picture_id" 
@@ -74,7 +74,7 @@ class AsyncArchXAIDatabaseHandler:
                     file_hash, model_version
                 )
             else:
-                # Hae mikä tahansa olemassa oleva tulos
+                # Retrieve any existing result
                 row = await conn.fetchrow(
                     '''SELECT t."raw_text" FROM "Texts" t 
                        JOIN "Pictures" p ON t."picture_id" = p."picture_id" 
@@ -85,19 +85,19 @@ class AsyncArchXAIDatabaseHandler:
 
     async def initialize_document(self, doc_type: str, storage_key: str, file_hash: str) -> Tuple[int, int]:
         """
-        Alustaa dokumentin ja kuvan tietokannassa.
-        storage_key on MinIO-objektin avain.
+        Initializes the document and image in the database.
+        storage_key is the MinIO object key.
         """
         if not self.pool: return None, None
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                # 1. Luo dokumentti
+                # 1. Create document
                 doc_id = await conn.fetchval(
                     'INSERT INTO "Documents" ("document_type") VALUES ($1) RETURNING "document_id"', 
                     doc_type
                 )
                 
-                # 2. Luo kuva (tai päivitä yhteys dokumenttiin, jos hash on jo olemassa)
+                # 2. Create image (or update connection to document if hash already exists)
                 pic_id = await conn.fetchval(
                     '''INSERT INTO "Pictures" ("document_id", "sha256_hash", "file_path") 
                        VALUES ($1, $2, $3) 
@@ -107,7 +107,7 @@ class AsyncArchXAIDatabaseHandler:
                     doc_id, file_hash, storage_key
                 )
                 
-                # 3. Asetetään prosessointitila
+                # 3. Set processing status
                 await conn.execute(
                     'INSERT INTO "Processing_Status" ("document_id", "status", "current_stage") VALUES ($1, $2, $3)', 
                     doc_id, 'Processing', 'Detection'
@@ -116,7 +116,7 @@ class AsyncArchXAIDatabaseHandler:
                 return doc_id, pic_id
 
     async def save_htr_results(self, doc_id: int, pic_id: int, results: List, lang: str, model_ver: str, confidence_score: float):
-        """Tallentaa HTR-tulokset (Master-teksti ja yksittäiset rivit)."""
+        """Saves HTR results (Master text and individual lines)."""
         if not self.pool: return
         
         full_text = "\n".join([r.text for r in results])
@@ -124,11 +124,11 @@ class AsyncArchXAIDatabaseHandler:
         
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # CHANGE: Removed 'ON CONFLICT' because we want to allow multiple versions 
+                # of the same text from different models. Performing a clean INSERT now.
                 text_id = await conn.fetchval(
                     '''INSERT INTO "Texts" ("document_id", "picture_id", "raw_text", "raw_text_sha256", "language_code", "model_version", "confidence_score") 
                        VALUES ($1, $2, $3, $4, $5, $6, $7) 
-                       ON CONFLICT ("raw_text_sha256") 
-                       DO UPDATE SET "processed_at" = CURRENT_TIMESTAMP 
                        RETURNING "text_id"''',
                     doc_id, pic_id, full_text, text_hash, lang, model_ver, confidence_score
                 )
@@ -150,7 +150,7 @@ class AsyncArchXAIDatabaseHandler:
                 )
 
     async def update_status(self, doc_id: int, status: str, stage: Optional[str] = None, error: Optional[str] = None):
-        """Päivittää dokumentin prosessointitilan."""
+        """Updates the processing status of the document."""
         if not self.pool: return
         async with self.pool.acquire() as conn:
             await conn.execute(
@@ -160,46 +160,46 @@ class AsyncArchXAIDatabaseHandler:
 
     async def clear_image_data(self, file_hash: str) -> Optional[str]:
         """
-        Poistaa kuvaan liittyvät tiedot tietokannasta.
-        Palauttaa storage_keyn, jotta kuva voidaan poistaa myös MinIO:sta.
+        Deletes image-related data from the database.
+        Returns the storage_key so the image can also be deleted from MinIO.
         """
         if not self.pool: return None
         async with self.pool.acquire() as conn:
-            # 1. Haetaan storage_key ennen poistamista
+            # 1. Retrieve storage_key before deletion
             row = await conn.fetchrow('SELECT "file_path" FROM "Pictures" WHERE "sha256_hash" = $1', file_hash)
             storage_key = row["file_path"] if row else None
             
             async with conn.transaction():
-                # Haetaan pic_id ja doc_id poistamisia varten
+                # Retrieve pic_id and doc_id for deletion purposes
                 pic_row = await conn.fetchrow('SELECT "picture_id", "document_id" FROM "Pictures" WHERE "sha256_hash" = $1', file_hash)
                 
                 if pic_row:
                     pic_id = pic_row["picture_id"]
                     doc_id = pic_row["document_id"]
                     
-                    # Poistetaan lapsielementit
+                    # Delete child elements
                     await conn.execute('DELETE FROM "Texts" WHERE "picture_id" = $1', pic_id)
                     await conn.execute('DELETE FROM "Processing_Status" WHERE "document_id" = $1', doc_id)
                     await conn.execute('DELETE FROM "Pictures" WHERE "picture_id" = $1', pic_id)
                     
-                    # Poistetaan isäntä (Dokumentti)
+                    # Delete parent (Document)
                     await conn.execute('DELETE FROM "Documents" WHERE "document_id" = $1', doc_id)
                     
             return storage_key
 
     async def purge_orphaned_documents(self) -> int:
         """
-        Etsii ja poistaa kaikki dokumentit, joilla ei ole yhtäkään 
-        liitettyä kuvaa (Pictures). Palauttaa poistettujen määrän.
+        Finds and deletes all documents that do not have any 
+        linked images (Pictures). Returns the number of deleted documents.
         """
         if not self.pool: return 0
         async with self.pool.acquire() as conn:
-            # Poistetaan dokumentit, joita ei löydy Pictures-taulusta
+            # Delete documents not found in the Pictures table
             result = await conn.execute(
                 '''DELETE FROM "Documents" 
                    WHERE "document_id" NOT IN (SELECT "document_id" FROM "Pictures")'''
             )
-            # Palautetaan poistettujen rivien määrä (parseataan Postgresin vastausviestistä)
+            # Return the number of deleted rows (parsed from Postgres response message)
             if result and "DELETE" in result:
                 try:
                     return int(result.split(" DELETE ")[1].split(" ")[0])

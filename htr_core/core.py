@@ -15,7 +15,7 @@ from transformers.models.vit.modeling_vit import ViTEmbeddings, ViTPatchEmbeddin
 from collections import defaultdict, deque
 from pydantic import BaseModel, Field, ConfigDict
 
-# IMPORT FIX: Varmistetaan että RFDETR on mukana
+# IMPORT FIX: Ensuring RFDETR is available
 from rfdetr import RFDETRSeg2XLarge
 from .exceptions import HTRInferenceError
 
@@ -161,27 +161,27 @@ class HTRStandaloneProcessor:
 
     def get_model_metadata(self) -> Dict[str, Any]:
         """
-        Hakee mallin identifioivat tiedot Hugging Face -konfiguraatiosta.
+        Retrieves identifying information about the model from the Hugging Face configuration.
         """
         if not hasattr(self, 'rec_model'):
             return {"model_version": "unknown", "model_name": "unknown"}
             
         config = self.rec_model.config
         
-        # _name_or_path sisältää yleensä repo-ID:n (esim. 'Kansallisarkisto/multicentury-htr-model')
+        # _name_or_path typically contains the repository ID (e.g., 'Kansallisarkisto/multicentury-htr-model')
         model_id = getattr(config, "_name_or_path", "unknown_model")
         
-        # Arkkitehtuuri (esim. 'VisionEncoderDecoderModel')
+        # Architecture (e.g., 'VisionEncoderDecoderModel')
         arch = getattr(config, "architectures", ["unknown"])[0]
         
-        # Transformers-versio, jolla malli on tallennettu
+        # Transformers version used to save the model
         tf_version = getattr(config, "transformers_version", "unknown")
         
         return {
             "model_id": model_id,
             "architecture": arch,
             "transformers_version": tf_version,
-            # Luodaan kompakti merkkijono tietokantaa varten
+            # Creates a compact string for database storage
             "version_string": f"{model_id}@{tf_version}" 
         }
 

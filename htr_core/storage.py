@@ -10,7 +10,7 @@ logger = logging.getLogger("htr_core.storage")
 
 class MinIOStorageHandler:
     def __init__(self):
-        # Haetaan arvot .env-tiedostosta
+        # Retrieves values from the .env file
         self.access_key = os.getenv("MINIO_ROOT_USER", "archxai_admin")
         self.secret_key = os.getenv("MINIO_ROOT_PASSWORD", "archxai_secure_password_123")
         self.endpoint = os.getenv("MINIO_ENDPOINT", "localhost:9000")
@@ -29,7 +29,7 @@ class MinIOStorageHandler:
             raise
 
     def ensure_bucket(self):
-        """Varmistaa, että bucket on olemassa. TÄMÄ METODI ON PAKOLLINEN."""
+        """Ensures the bucket exists. THIS METHOD IS MANDATORY."""
         try:
             if not self.client.bucket_exists(self.bucket_name):
                 self.client.make_bucket(self.bucket_name)
@@ -41,7 +41,7 @@ class MinIOStorageHandler:
             raise
 
     def upload_image(self, image_input: Union[str, Path, bytes, Image.Image], file_hash: str) -> str:
-        """Lataa kuvan MinIO:on ja palauttaa objektin avaimen."""
+        """Uploads an image to MinIO and returns the object key."""
         object_name = f"{file_hash}.jpg"
         try:
             if isinstance(image_input, (str, Path)):
@@ -65,12 +65,12 @@ class MinIOStorageHandler:
             raise
 
     def delete_image(self, object_name: str):
-        """Poistaa kuvan MinIO:sta."""
+        """Deletes an image from MinIO."""
         try:
             self.client.remove_object(self.bucket_name, object_name)
         except Exception as e:
             logger.warning(f"Could not delete object {object_name} from MinIO: {e}")
 
     def get_public_url(self, object_name: str) -> str:
-        """Palauttaa julkisen URL-osoitteen kuvaan."""
+        """Returns the public URL for an image."""
         return f"http://{self.endpoint}/{self.bucket_name}/{object_name}"
