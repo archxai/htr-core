@@ -13,11 +13,14 @@ dependencies = [
     # --- AI & Machine Learning ---
     "torch",
     "torchvision",
-    "transformers",
+    "transformers>=4.36.0",           # Pinned to ensure compatibility with Tokenizers backend
     "accelerate",
     "optimum",                # Enables BetterTransformer optimization
     "rfdetr",                 # Custom detection model
     "huggingface-hub",
+    
+    # --- Tokenizer backend (REQUIRED for TrOCR models) ---
+    "tokenizers>=0.14.0",     # Pinned to match transformers 4.36+ (fixes TokenizersBackend error)
     
     # --- Minio storage ---
     "minio",

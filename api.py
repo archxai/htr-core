@@ -1,28 +1,45 @@
+import os
+import logging
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Query, Request
 from htr_core.service import HTRService
-from htr_core.core import LANGUAGE_MAP
+from htr_core.config import LANGUAGE_MAP, LANGUAGES_FILE
 from contextlib import asynccontextmanager
 from typing import Dict, Any
 from enum import Enum
 
-# 1. Define an Enum for supported languages to create a dropdown in Swagger UI
-class HTRLanguage(str, Enum):
-    Finnish = "Finnish"
-    Estonian = "Estonian"
-    Swedish = "Swedish"
-    Latvian = "Latvian"
+logger = logging.getLogger("api")
+
+# 1. Dynamically generate language enum from LANGUAGE_MAP (supports JSON config)
+def _build_language_enum() -> type[Enum]:
+    """Create a FastAPI-compatible Enum from the loaded language map."""
+    if not LANGUAGE_MAP:
+        raise RuntimeError(
+            f"No languages loaded from 'LANGUAGE_MAP'. "
+            f"Check {LANGUAGES_FILE} and ensure Hugging Face repos are accessible."
+        )
+    
+    # Capitalize keys for display in Swagger UI
+    lang_items = {name.capitalize(): name for name in sorted(LANGUAGE_MAP.keys())}
+    
+    return Enum("HTRLanguage", lang_items)
+
+# ✅ Build the enum once at module load time
+HTRLanguage = _build_language_enum()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Initialize a registry to hold services for different languages
     app.state.htr_services: Dict[str, HTRService] = {}
+    app.state.languages = list(LANGUAGE_MAP.keys())
+    
+    logger.info(f"Available languages: {app.state.languages}")
     
     yield
     
     # Shutdown: Gracefully close connections for all initialized language services
     for lang, service in app.state.htr_services.items():
         await service.stop()
-        print(f"HTR Service for {lang} stopped.")
+        logger.info(f"HTR Service for {lang} stopped.")
 
 app = FastAPI(
     title="ArchXAI HTR API Service", 
@@ -30,15 +47,16 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# ✅ FIXED: Use dynamic Enum with default value for Swagger dropdown
 async def get_htr_service(
-    request: Request, 
-    lang: HTRLanguage = Query(HTRLanguage.Finnish, description="Select the language of the text")
+    request: Request,
+    lang: HTRLanguage = Query(..., description="Language of the text")
 ) -> HTRService:
     """
     Dependency that returns the HTRService for the requested language.
     If the service for the language isn't loaded yet, it initializes it.
     """
-    # Convert Enum value to lowercase to match LANGUAGE_MAP keys
+    # Convert enum value to lowercase to match LANGUAGE_MAP keys
     lang_key = lang.value.lower()
     
     # Check if the service for this language is already in the cache
@@ -48,19 +66,20 @@ async def get_htr_service(
             service = HTRService(language=lang_key)
             await service.start()
             request.app.state.htr_services[lang_key] = service
+            logger.info(f"Initialized HTR service for language '{lang_key}'")
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to initialize HTR service for {lang.value}: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Failed to initialize HTR service for {lang_key}: {str(e)}")
 
     return request.app.state.htr_services[lang_key]
 
 @app.post("/process", response_model=Dict[str, Any])
 async def process_image(
     file: UploadFile = File(...),
-    lang: HTRLanguage = Query(HTRLanguage.Finnish, description="Language of the text"),
+    lang: HTRLanguage = Query(..., description="Language of the text"),
     doc_type: str = Query("Historical_Manuscript", description="Document category for database"),
     rerun: bool = Query(False, description="Force re-process: delete previous DB and MinIO data"),
     alternative: bool = Query(False, description="Allow storing new results for the same image using a different model version"),
-    service: HTRService = Depends(get_htr_service)
+    service: HTRService = Depends(get_htr_service),
 ):
     """
     Processes an image through the full HTR pipeline:
@@ -102,7 +121,20 @@ async def health_check(request: Request):
         "status": "online",
         "loaded_languages": list(services_status.keys()),
         "database_connections": services_status,
-        "total_services_loaded": len(services_status)
+        "total_services_loaded": len(services_status),
+        "available_languages": request.app.state.languages,
+        "config_file": LANGUAGES_FILE
+    }
+
+@app.get("/languages", response_model=Dict[str, Any])
+async def list_languages():
+    """
+    Returns the list of available languages and their metadata.
+    """
+    return {
+        "available_languages": list(LANGUAGE_MAP.keys()),
+        "config_file": LANGUAGES_FILE,
+        "total_count": len(LANGUAGE_MAP)
     }
 
 if __name__ == "__main__":

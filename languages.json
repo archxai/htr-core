@@ -1,0 +1,18 @@
+{
+  "estonian": {
+    "repo": "Kansallisarkisto/estonian-large-handwritten",
+    "description": "Estonian 19th-century manuscripts"
+  },
+  "finnish": {
+    "repo": "Kansallisarkisto/multicentury-htr-model",
+    "description": "Finnish multi-century HTR"
+  },
+  "swedish": {
+    "repo": "Kansallisarkisto/multicentury-htr-model",
+    "description": "Swedish multi-century HTR"
+  },
+  "latvian": {
+    "repo": "Kansallisarkisto/latvian-large-handwritten",
+    "description": "Latvian historical texts"
+  }
+}

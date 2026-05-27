@@ -174,6 +174,11 @@ curl -X 'GET' 'http://localhost:8081/health' -H 'accept: application/json'
 | `rerun` | Force re-process: deletes previous DB and MinIO data | `false` |
 | `alternative` | Allow storing new results for the same image using a different model version | `false` |
 
+### 🌍 Extending Language Support
+The engine is designed to be dynamically extensible. You can add new languages or custom TrOCR models from HuggingFace without modifying the source code.
+
+📖 **See [Adding New Languages](addinglanguages.md)** for the detailed guide on model requirements and how to configure `languages.json`.
+
 ### Option C: Python Library Integration
 ```python
 from htr_core.service import HTRService

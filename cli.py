@@ -7,6 +7,7 @@ from pathlib import Path
 from htr_core.service import HTRService
 from htr_core.core import LANGUAGE_MAP
 from htr_core.exceptions import HTRCoreError
+from htr_core.config import list_languages_with_metadata, clear_validation_cache
 
 # Loggausasetukset
 logging.basicConfig(
@@ -117,10 +118,17 @@ async def run_pipeline(args):
     await service.stop()
 
 def main():
-    parser = argparse.ArgumentParser(description="ArchXAI HTR CLI")
+    # Get available languages dynamically from config
+    available_langs = sorted(LANGUAGE_MAP.keys())
+    
+    parser = argparse.ArgumentParser(
+        description=f"ArchXAI HTR CLI - Supported languages: {', '.join(available_langs)}",
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("input", help="File or directory")
     
-    lang_choices = [l.capitalize() for l in LANGUAGE_MAP.keys()]
+    # Use available languages from LANGUAGE_MAP for dynamic choices
+    lang_choices = [l.capitalize() for l in available_langs]
     parser.add_argument("--lang", choices=lang_choices, default="Finnish", help="Language of the text")
     parser.add_argument("--mode", choices=["Fast", "Balanced", "Detailed"], default="Balanced", help="Inference mode")
     parser.add_argument("--device", default=None, help="Device to use (e.g. 'cuda' or 'cpu')")
@@ -131,7 +139,31 @@ def main():
     parser.add_argument("--rerun", action="store_true", help="Force re-process: delete previous DB and MinIO data")
     parser.add_argument("--alternative", action="store_true", help="Allow storing new results for the same image using a different model")
     
+    # New utility commands
+    parser.add_argument("--list-langs", action="store_true", help="List all available languages with metadata")
+    parser.add_argument("--clear-cache", action="store_true", help="Clear model validation cache")
+    
     args = parser.parse_args()
+
+    # Handle utility commands
+    if args.list_langs:
+        from htr_core.config import get_language_descriptions
+        print("\n" + "="*50)
+        print(" AVAILABLE LANGUAGES")
+        print("="*50)
+        for lang, repo in LANGUAGE_MAP.items():
+            desc = get_language_descriptions().get(lang)
+            print(f"  - {lang.capitalize():12} → {repo}")
+            if desc:
+                print(f"    Description: {desc}")
+        print("="*50 + "\n")
+        return
+    
+    if args.clear_cache:
+        from htr_core.config import clear_validation_cache
+        count = clear_validation_cache()
+        print(f"✅ Cleared {count} entries from model validation cache.")
+        return
 
     try:
         asyncio.run(run_pipeline(args))

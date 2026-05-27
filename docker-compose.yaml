@@ -1,0 +1,27 @@
+services:
+  htr-api:
+    image: archxai/htr-core:latest
+    container_name: htr-api
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8081:8081"
+    env_file:
+      - ./htr_core/.env # This loads variables from .env
+    volumes:
+      - ./minio_data:/minio_data
+    command: ["python", "api.py"]
+
+  htr-cli:
+    image: archxai/htr-core:latest
+    container_name: htr-cli-batch
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - ./htr_core/.env
+    volumes:
+      - ./minio_data:/minio_data
+      - ./images:/images:ro
+    command: ["python", "cli.py", "/images", "--lang", "Finnish"]
