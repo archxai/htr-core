@@ -190,6 +190,30 @@ class HTRStandaloneProcessor:
             "version_string": f"{model_id}@{tf_version}" 
         }
 
+    def generate_visualizations(self, image: Image.Image, segments: List[SegmentResult], lines: List[LineResult]) -> Image.Image:
+        """
+        Generates a visualization image where segments and lines are drawn as bounding boxes.
+        Returns a PIL Image.
+        """
+        # Convert PIL to OpenCV format
+        vis_img = np.array(image.convert("RGB"))
+        vis_img = cv2.cvtColor(vis_img, cv2.COLOR_RGB2BGR)
+
+        # Draw Segments (Green)
+        for seg in segments:
+            x1, y1, x2, y2 = seg.bbox
+            cv2.rectangle(vis_img, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
+
+        # Draw Lines (Red)
+        for line in lines:
+            x1, y1, x2, y2 = line.bbox
+            cv2.rectangle(vis_img, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 1)
+
+        # Convert back to RGB and PIL
+        vis_img = cv2.cvtColor(vis_img, cv2.COLOR_BGR2RGB)
+        return Image.fromarray(vis_img)
+    
+    
     def process(self, image: Image.Image) -> Tuple[List[SegmentResult], List[LineResult], float, Dict[str, float]]:
         """
         Processes an image:

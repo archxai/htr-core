@@ -74,3 +74,26 @@ class MinIOStorageHandler:
     def get_public_url(self, object_name: str) -> str:
         """Returns the public URL for an image."""
         return f"http://{self.endpoint}/{self.bucket_name}/{object_name}"
+    
+    def upload_boxed_image(self, boxed_image: Image.Image, file_hash: str) -> str:
+        """
+        Uploads the visualized boxed image to MinIO.
+        Naming convention: {file_hash}_segments.jpg
+        """
+        object_name = f"{file_hash}_segments.jpg"
+        try:
+            buf = BytesIO()
+            boxed_image.convert("RGB").save(buf, format="JPEG")
+            buf.seek(0)
+            
+            self.client.put_object(
+                self.bucket_name, 
+                object_name, 
+                buf, 
+                buf.getbuffer().nbytes, 
+                "image/jpeg"
+            )
+            return object_name
+        except Exception as e:
+            logger.error(f"MinIO boxed image upload failed for {object_name}: {e}")
+            raise

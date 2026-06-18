@@ -50,19 +50,26 @@ class AsyncArchXAIDatabaseHandler:
         return sha256.hexdigest()
 
     async def get_transcription(self, file_hash: str, model_version: Optional[str] = None) -> Optional[str]:
+        """
+        Retrieves the transcription. 
+        Uses COALESCE to prefer the human-corrected text over the original AI output.
+        """
         if not self.pool: return None
         async with self.pool.acquire() as conn:
+            # Use COALESCE to prioritize corrected_text (human) over original_raw_text (AI)
+            query = '''
+                SELECT COALESCE(t."corrected_text", t."original_raw_text") 
+                FROM "Texts" t 
+                JOIN "Pictures" p ON t."picture_id" = p."picture_id" 
+                WHERE p."sha256_hash" = $1
+            '''
+            params = [file_hash]
             if model_version:
-                row = await conn.fetchrow(
-                    'SELECT t."raw_text" FROM "Texts" t JOIN "Pictures" p ON t."picture_id" = p."picture_id" WHERE p."sha256_hash" = $1 AND t."model_version" = $2', 
-                    file_hash, model_version
-                )
-            else:
-                row = await conn.fetchrow(
-                    'SELECT t."raw_text" FROM "Texts" t JOIN "Pictures" p ON t."picture_id" = p."picture_id" WHERE p."sha256_hash" = $1', 
-                    file_hash
-                )
-            return row["raw_text"] if row else None
+                query += ' AND t."model_version" = $2'
+                params.append(model_version)
+            
+            row = await conn.fetchrow(query, *params)
+            return row[0] if row else None
 
     async def initialize_document(self, doc_type: str, storage_key: str, file_hash: str) -> Tuple[int, int]:
         if not self.pool: return None, None
@@ -76,44 +83,75 @@ class AsyncArchXAIDatabaseHandler:
                 await conn.execute('INSERT INTO "Processing_Status" ("document_id", "status", "current_stage") VALUES ($1, $2, $3)', doc_id, 'Processing', 'Detection')
                 return doc_id, pic_id
 
+    async def update_boxed_image_path(self, pic_id: int, storage_key: str):
+        """Updates the path to the boxed visualization image in the Pictures table."""
+        if not self.pool: return
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                'UPDATE "Pictures" SET "boxed_image_path" = $1 WHERE "picture_id" = $2',
+                storage_key, pic_id
+            )
+
     async def _save_segments_internal(self, conn: asyncpg.Connection, text_id: int, segments: List) -> List[int]:
-        """Internal helper to save segments using an existing connection to avoid deadlocks."""
+        """Internal helper to save segments. Note: segment_text is now derived from lines."""
         segment_ids = []
         for i, seg in enumerate(segments):
             s_id = await conn.fetchval(
-                'INSERT INTO "Text_Segments" ("text_id", "segment_number", "segment_text", "confidence_score", "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING "segment_id"',
-                text_id, i+1, seg.text, seg.confidence, seg.bbox[0], seg.bbox[1], seg.bbox[2], seg.bbox[3]
+                'INSERT INTO "Text_Segments" ("text_id", "segment_number", "confidence_score", "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax") VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING "segment_id"',
+                text_id, i+1, seg.confidence, seg.bbox[0], seg.bbox[1], seg.bbox[2], seg.bbox[3]
             )
             segment_ids.append(s_id)
         return segment_ids
 
     async def save_htr_results(self, doc_id: int, pic_id: int, segments: List, lines: List, lang: str, model_ver: str, confidence_score: float):
+        """
+        Saves HTR results using an optimized approach:
+        1. Inserts master text (original_raw_text).
+        2. Inserts segments.
+        3. Inserts lines without segment_id.
+        4. Performs a bulk DB update to associate lines to segments based on BBox overlap.
+        """
         if not self.pool: return
         full_text = "\n".join([r.text for r in lines])
         text_hash = hashlib.sha256(full_text.encode()).hexdigest()
         
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # 1. Insert into Texts (using original_raw_text)
                 text_id = await conn.fetchval(
-                    'INSERT INTO "Texts" ("document_id", "picture_id", "raw_text", "raw_text_sha256", "language_code", "model_version", "confidence_score") VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING "text_id"',
+                    'INSERT INTO "Texts" ("document_id", "picture_id", "original_raw_text", "raw_text_sha256", "language_code", "model_version", "confidence_score") VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING "text_id"',
                     doc_id, pic_id, full_text, text_hash, lang, model_ver, confidence_score
                 )
-                # Pass existing connection to avoid pool exhaustion
-                segment_ids = await self._save_segments_internal(conn, text_id, segments)
                 
+                # 2. Save segments
+                await self._save_segments_internal(conn, text_id, segments)
+                
+                # 3. Insert lines (initially without segment_id)
                 line_data = []
                 for line_res in lines:
-                    assigned_segment_id = None
-                    for seg_idx, seg in enumerate(segments):
-                        sx1, sy1, sx2, sy2 = seg.bbox
-                        lx1, ly1, lx2, ly2 = line_res.bbox
-                        line_center_x, line_center_y = (lx1 + lx2) / 2, (ly1 + ly2) / 2
-                        if sx1 <= line_center_x <= sx2 and sy1 <= line_center_y <= sy2:
-                            assigned_segment_id = segment_ids[seg_idx]
-                            break
-                    line_data.append((text_id, assigned_segment_id, line_res.line_number, line_res.text, line_res.recognition_confidence, line_res.bbox[0], line_res.bbox[1], line_res.bbox[2], line_res.bbox[3]))
+                    line_data.append((
+                        text_id, None, line_res.line_number, line_res.text, 
+                        line_res.recognition_confidence, line_res.bbox[0], 
+                        line_res.bbox[1], line_res.bbox[2], line_res.bbox[3]
+                    ))
                 
-                await conn.executemany('INSERT INTO "Text_Lines" ("text_id", "segment_id", "line_number", "line_text", "confidence_score", "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)', line_data)
+                await conn.executemany(
+                    'INSERT INTO "Text_Lines" ("text_id", "segment_id", "line_number", "line_text", "confidence_score", "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)', 
+                    line_data
+                )
+                
+                # 4. OPTIMIZED: Bulk associate lines to segments using a spatial join in SQL
+                # A line belongs to a segment if its center point is within the segment's BBox
+                await conn.execute('''
+                    UPDATE "Text_Lines" l
+                    SET "segment_id" = s."segment_id"
+                    FROM "Text_Segments" s
+                    WHERE l."text_id" = s."text_id"
+                      AND (l."bbox_xmin" + l."bbox_xmax") / 2 >= s."bbox_xmin"
+                      AND (l."bbox_xmin" + l."bbox_xmax") / 2 <= s."bbox_xmax"
+                      AND (l."bbox_ymin" + l."bbox_ymax") / 2 >= s."bbox_ymin"
+                      AND (l."bbox_ymin" + l."bbox_ymax") / 2 <= s."bbox_ymax"
+                ''')
 
     async def update_status(self, doc_id: int, status: str, stage: Optional[str] = None, error: Optional[str] = None):
         if not self.pool: return

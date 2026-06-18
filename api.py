@@ -47,7 +47,7 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# ✅ FIXED: Use dynamic Enum with default value for Swagger dropdown
+# ✅ Dependency to provide the correct HTRService for the requested language
 async def get_htr_service(
     request: Request,
     lang: HTRLanguage = Query(..., description="Language of the text")
@@ -76,6 +76,7 @@ async def get_htr_service(
 async def process_image(
     file: UploadFile = File(...),
     lang: HTRLanguage = Query(..., description="Language of the text"),
+    mode: str = Query("Balanced", enum=["Fast", "Balanced", "Detailed"], description="Inference confidence mode"),
     doc_type: str = Query("Historical_Manuscript", description="Document category for database"),
     rerun: bool = Query(False, description="Force re-process: delete previous DB and MinIO data"),
     alternative: bool = Query(False, description="Allow storing new results for the same image using a different model version"),
@@ -94,17 +95,20 @@ async def process_image(
         raise HTTPException(status_code=400, detail="The uploaded file is empty")
 
     try:
+        # Pass 'mode' to the service to update detection thresholds dynamically
         result = await service.process_image(
             image_input=img_bytes,
             doc_type=doc_type,
             rerun=rerun,
-            alternative=alternative
+            alternative=alternative,
+            mode=mode
         )
         return result
 
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        logger.exception(f"Internal Server Error during processing: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
 
 @app.get("/health")
@@ -139,4 +143,5 @@ async def list_languages():
 
 if __name__ == "__main__":
     import uvicorn
+    # Run on port 8081 to avoid conflicts with common local services
     uvicorn.run(app, host="0.0.0.0", port=8081)

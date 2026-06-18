@@ -1,4 +1,5 @@
 services:
+  # HTR API Service: Handles real-time requests
   htr-api:
     image: archxai/htr-core:latest
     container_name: htr-api
@@ -8,11 +9,14 @@ services:
     ports:
       - "8081:8081"
     env_file:
-      - ./htr_core/.env # This loads variables from .env
+      - ./htr_core/.env # Load environment variables for DB and MinIO
     volumes:
-      - ./minio_data:/minio_data
+      - ./testfiles:/app/testfiles # Mount local images for processing
+    networks:
+      - archxai-internal # Join the shared infrastructure network
     command: ["python", "api.py"]
 
+  # HTR CLI Service: Handles batch processing of folders
   htr-cli:
     image: archxai/htr-core:latest
     container_name: htr-cli-batch
@@ -22,6 +26,12 @@ services:
     env_file:
       - ./htr_core/.env
     volumes:
-      - ./minio_data:/minio_data
-      - ./images:/images:ro
+      - ./images:/images:ro # Mount source images as read-only
+    networks:
+      - archxai-internal # Join the shared infrastructure network
     command: ["python", "cli.py", "/images", "--lang", "Finnish"]
+
+# Use the external network created by the db-core project
+networks:
+  archxai-internal:
+    external: true
