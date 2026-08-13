@@ -10,37 +10,35 @@ readme = "readme.md"
 requires-python = ">=3.10"
 
 dependencies = [
-    # --- AI & Machine Learning ---
-    "torch",
-    "torchvision",
-    "transformers>=4.36.0",           # Pinned to ensure compatibility with Tokenizers backend
+    # --- AI & Machine Learning (Latest Compatible Versions) ---
+    "torch>=2.5.0",
+    "torchaudio>=2.5.0",
+    "torchvision>=0.20.0",
+    "transformers>=4.40.0",
     "accelerate",
-    "optimum",                # Enables BetterTransformer optimization
-    "rfdetr",                 # Custom detection model
+    "optimum",
+    "rfdetr",
     "huggingface-hub",
+    "tokenizers>=0.14.0",
     
-    # --- Tokenizer backend (REQUIRED for TrOCR models) ---
-    "tokenizers>=0.14.0",     # Pinned to match transformers 4.36+ (fixes TokenizersBackend error)
-    
-    # --- Minio storage ---
+    # --- MinIO storage ---
     "minio",
 
     # --- Image Processing ---
-    "numpy",
-    "Pillow",
-    "opencv-python-headless", # Optimal for Docker/Server environments (no GUI dependencies)
-    
+    "Pillow>=10.0.0",
+    "opencv-python-headless>=4.10.0",
+
     # --- Data Validation & Management ---
-    "pydantic>=2.0",          # Strict type validation for LineResult and API models
-    "python-dotenv",          # Environment variable management for DB secrets
-    
+    "pydantic>=2.0",
+    "python-dotenv",
+
     # --- Database ---
-    "asyncpg",                # Asynchronous PostgreSQL driver
-    
+    "asyncpg>=0.30.0",
+
     # --- Web API & Server ---
-    "fastapi",                # Web framework for the API layer
-    "uvicorn",                # ASGI server to run the API
-    "python-multipart",       # REQUIRED: To handle file uploads in FastAPI (UploadFile)
+    "fastapi>=0.110.0",
+    "uvicorn>=0.30.0",
+    "python-multipart>=0.0.9",
 ]
 
 [project.optional-dependencies]

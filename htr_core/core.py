@@ -349,7 +349,7 @@ class HTRStandaloneProcessor:
                         original_idx = batch_idx_list[j]
                         line_meta = raw_lines[original_idx]
                         final_lines.append(LineResult(
-                            line_number=j + 1, text=text.strip() or "[no text]", 
+                            line_number=j + 1, text=text.strip() if text.strip() else "", 
                             bbox=line_meta["bbox"], detection_confidence=line_meta["conf"],
                             recognition_confidence=batch_rec_confidences[j]
                         ))

@@ -76,7 +76,7 @@ async def get_htr_service(
 async def process_image(
     file: UploadFile = File(...),
     lang: HTRLanguage = Query(..., description="Language of the text"),
-    mode: str = Query("Balanced", enum=["Fast", "Balanced", "Detailed"], description="Inference confidence mode"),
+    mode: str = Query("Balanced", enum=["Fast", "Balanced", "Accurate"], description="Inference confidence mode"),
     doc_type: str = Query("Historical_Manuscript", description="Document category for database"),
     rerun: bool = Query(False, description="Force re-process: delete previous DB and MinIO data"),
     alternative: bool = Query(False, description="Allow storing new results for the same image using a different model version"),

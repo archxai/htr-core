@@ -41,8 +41,16 @@ class MinIOStorageHandler:
             raise
 
     def upload_image(self, image_input: Union[str, Path, bytes, Image.Image], file_hash: str) -> str:
-        """Uploads an image to MinIO and returns the object key."""
         object_name = f"{file_hash}.jpg"
+        # ✅ Skip if already exists in MinIO
+        try:
+            if self.client.stat_object(self.bucket_name, object_name):
+                logger.info(f"Image {file_hash[:10]} already in MinIO. Skipping upload.")
+                return object_name
+        except Exception as e:
+            # Object doesn’t exist — proceed with upload
+            pass
+
         try:
             if isinstance(image_input, (str, Path)):
                 self.client.fput_object(self.bucket_name, object_name, str(image_input))
