@@ -104,13 +104,6 @@ class AsyncArchXAIDatabaseHandler:
         mime_type: Optional[str] = None,
         force_new_picture: bool = False,
     ) -> Tuple[Optional[int], Optional[int]]:
-        """
-        Initialize document and picture records.
-        
-        Args:
-            force_new_picture: If True, reuse existing picture for same hash
-                             (used for alternative mode to link new doc to existing image)
-        """
         if not self.pool:
             return None, None
 
@@ -125,7 +118,6 @@ class AsyncArchXAIDatabaseHandler:
                     doc_type
                 )
                 
-                # Build dynamic INSERT for Pictures
                 columns = ["document_id", "sha256_hash", "file_path"]
                 values = [doc_id, file_hash, storage_key]
                 placeholders = ["$1", "$2", "$3"]
@@ -167,7 +159,6 @@ class AsyncArchXAIDatabaseHandler:
                     values.append(mime_type)
                     param_idx += 1
                 
-                # For alternative mode: reuse existing picture
                 if force_new_picture:
                     existing_pic = await conn.fetchrow(
                         'SELECT "picture_id" FROM "Pictures" WHERE "sha256_hash" = $1',
@@ -186,7 +177,6 @@ class AsyncArchXAIDatabaseHandler:
                         '''
                         pic_id = await conn.fetchval(query, *values)
                 else:
-                    # Normal mode: upsert by hash
                     query = f'''
                         INSERT INTO "Pictures" 
                         ({", ".join(f'"{col}"' for col in columns)}) 
@@ -220,7 +210,6 @@ class AsyncArchXAIDatabaseHandler:
         self,
         doc_id: int,
         pic_id: Optional[int],
-        segments: List,
         lines: List,
         user_chosen_language: str,
         detected_language_code: Optional[str],
@@ -230,15 +219,22 @@ class AsyncArchXAIDatabaseHandler:
         text_origin: str = "HTR",
         inference_mode: str = "Balanced",
     ) -> int:
+        """
+        Save HTR results to database.
+        
+        Simplified: No more paragraph/segment hierarchy - only line segments.
+        Each detected line is saved as both a Text_Segments and Text_Lines entry.
+        """
         if not self.pool:
             raise HTRDatabaseError("Database pool not available")
             
-        full_text = "\n".join([r.text for r in lines])
+        full_text = "\n".join([l.text for l in lines if l.text])
         text_hash = hashlib.sha256(full_text.encode()).hexdigest()
         model_details_json = json.dumps(model_details) if model_details else None
         
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # Insert main text record
                 text_id = await conn.fetchval(
                     '''
                     INSERT INTO "Texts" 
@@ -255,24 +251,9 @@ class AsyncArchXAIDatabaseHandler:
                     text_origin, inference_mode
                 )
                 
-                # Save paragraph-level segments
-                paragraph_segment_ids = []
-                for i, seg in enumerate(segments):
-                    s_id = await conn.fetchval(
-                        '''
-                        INSERT INTO "Text_Segments" 
-                        ("text_id", "segment_number", "confidence_score", 
-                         "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax") 
-                        VALUES ($1, $2, $3, $4, $5, $6, $7) 
-                        RETURNING "segment_id"
-                        ''',
-                        text_id, i + 1, seg.confidence,
-                        seg.bbox[0], seg.bbox[1], seg.bbox[2], seg.bbox[3]
-                    )
-                    paragraph_segment_ids.append(s_id)
-                
-                # Save line-level segments and lines
+                # Save each detected line as a segment and line entry
                 for line_res in lines:
+                    # Save line as a Text_Segments entry (represents the line bounding box)
                     line_segment_id = await conn.fetchval(
                         '''
                         INSERT INTO "Text_Segments" 
@@ -285,25 +266,16 @@ class AsyncArchXAIDatabaseHandler:
                         line_res.bbox[0], line_res.bbox[1], line_res.bbox[2], line_res.bbox[3]
                     )
                     
-                    # Find paragraph segment by centroid
-                    paragraph_seg_id = None
-                    for i, seg in enumerate(segments):
-                        sx1, sy1, sx2, sy2 = seg.bbox
-                        lx1, ly1, lx2, ly2 = line_res.bbox
-                        line_center_x = (lx1 + lx2) / 2
-                        line_center_y = (ly1 + ly2) / 2
-                        if sx1 <= line_center_x <= sx2 and sy1 <= line_center_y <= sy2:
-                            paragraph_seg_id = paragraph_segment_ids[i]
-                            break
-                    
+                    # Save line text as a Text_Lines entry
+                    # segment_id is NULL since we no longer have paragraph hierarchy
                     await conn.execute(
                         '''
                         INSERT INTO "Text_Lines" 
                         ("text_id", "segment_id", "line_segment_id", "line_number", "line_text", 
                          "confidence_score", "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax") 
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                        VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9)
                         ''',
-                        text_id, paragraph_seg_id, line_segment_id,
+                        text_id, line_segment_id,
                         line_res.line_number, line_res.text,
                         line_res.recognition_confidence, line_res.bbox[0],
                         line_res.bbox[1], line_res.bbox[2], line_res.bbox[3]
