@@ -1,0 +1,186 @@
+/* Whole page */
+html,
+body {
+    background: #0b1120 !important;
+    margin: 0;
+    min-height: 100vh;
+}
+
+/* Main Gradio container + theme variables */
+.gradio-container {
+    background: #0b1120 !important;
+    color: #e5e7eb !important;
+
+    width: 100vw !important;
+    max-width: none !important;
+    min-height: 100vh !important;
+    padding: 2rem !important;
+
+    /* Gradio theme variables */
+    --body-background-fill: #0b1120;
+    --body-background-fill-dark: #0b1120;
+    --body-text-color: #e5e7eb;
+    --body-text-color-subdued: #94a3b8;
+
+    --block-background-fill: #111827;
+    --block-background-fill-dark: #111827;
+    --block-border-color: #1e3a5f;
+    --block-border-color-dark: #1e3a5f;
+    --block-title-text-color: #e5e7eb;
+    --block-label-text-color: #e5e7eb;
+    --block-label-background-fill: #111827;
+
+    --input-background-fill: #020617;
+    --input-background-fill-dark: #020617;
+    --input-border-color: #334155;
+    --input-border-color-focus: #38bdf8;
+    --input-placeholder-color: #64748b;
+
+    --button-primary-background-fill: linear-gradient(135deg, #2563eb, #38bdf8);
+    --button-primary-background-fill-hover: linear-gradient(135deg, #1d4ed8, #0ea5e9);
+    --button-primary-text-color: #ffffff;
+
+    --accordion-background-fill: #111827;
+}
+
+/* Header */
+#app-title {
+    text-align: center;
+    color: #f8fafc !important;
+    margin-bottom: 0.25rem;
+}
+
+#app-description {
+    text-align: center;
+    color: #94a3b8 !important;
+    margin-bottom: 2rem;
+}
+
+/* Main panel wrappers only */
+.htr-panel,
+.result-panel {
+    background: #111827 !important;
+    border: 1px solid #1e3a5f !important;
+    border-radius: 16px !important;
+    padding: 1rem !important;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35) !important;
+}
+
+/* Labels */
+label,
+.label-wrap,
+.label-wrap span {
+    color: #e5e7eb !important;
+    background: transparent !important;
+}
+
+/* Text areas*/
+textarea {
+    background: #020617 !important;
+    color: #e5e7eb !important;
+    border-color: #334155 !important;
+}
+
+/* Output text styling */
+.primary-output textarea {
+    line-height: 1.6;
+}
+
+/* Primary button */
+button.primary {
+    background: linear-gradient(135deg, #2563eb, #38bdf8) !important;
+    color: #ffffff !important;
+    border: none !important;
+    border-radius: 999px !important;
+    font-weight: 600 !important;
+}
+
+button.primary:hover {
+    background: linear-gradient(135deg, #1d4ed8, #0ea5e9) !important;
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.35) !important;
+}
+
+/* Markdown/text */
+p,
+h1,
+h2,
+h3,
+h4 {
+    color: #e5e7eb !important;
+}
+
+/* JSON / code output */
+pre,
+code {
+    background: #020617 !important;
+    color: #dbeafe !important;
+}
+
+/* Footer */
+footer {
+    color: #64748b !important;
+}
+
+
+/* Header with logo */
+#app-header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1.25rem;
+    margin-bottom: 2rem;
+}
+
+#app-logo {
+    width: 24rem;
+    height: 12rem;
+    object-fit: contain;
+    flex-shrink: 0;
+}
+
+#app-header-text {
+    text-align: left;
+}
+
+#app-header-text h1 {
+    color: #f8fafc !important;
+    margin: 0 0 0.25rem 0;
+}
+
+#app-header-text p {
+    color: #94a3b8 !important;
+    margin: 0;
+}
+
+/* ==========================================================
+   Header mobile layout
+   On small screens: image on top, text below
+   ========================================================== */
+
+@media (max-width: 768px) {
+    #app-header {
+        flex-direction: column !important;
+        align-items: center !important;
+        justify-content: center !important;
+        gap: 0.75rem !important;
+        text-align: center !important;
+    }
+
+    #app-logo {
+        width: 100vw !important;
+    }
+
+    #app-header-text {
+        text-align: center !important;
+    }
+
+    #app-header-text h1 {
+        font-size: 1.6rem !important;
+        line-height: 1.2 !important;
+    }
+
+    #app-header-text p {
+        font-size: 0.95rem !important;
+        line-height: 1.4 !important;
+    }
+}
