@@ -70,18 +70,19 @@ app = FastAPI(
 
 async def get_htr_service(
     request: Request,
-    lang: HTRLanguage = Query(..., description="Language of the text")
+    lang: HTRLanguage = Query(..., description="Language of the text"),
+    mode: str = Query("Balanced", enum=["Fast", "Balanced", "Accurate"], description="Inference confidence mode"),
 ) -> HTRService:
     lang_key = lang.value.lower()
     
     if lang_key not in request.app.state.htr_services:
         try:
-            service = HTRService(language=lang_key)
+            service = HTRService(language=lang_key, mode=mode)
             await service.start()
             request.app.state.htr_services[lang_key] = service
-            logger.info(f"Initialized HTR service for language '{lang_key}'")
+            logger.info(f"Initialized HTR service for language '{lang_key}' with mode '{mode}'")
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to initialize HTR service for {lang_key}: {str(e)}")
+                raise HTTPException(status_code=500, detail=f"Failed to initialize HTR service for {lang_key}: {str(e)}")
 
     return request.app.state.htr_services[lang_key]
 
@@ -109,12 +110,17 @@ async def process_image(
         raise HTTPException(status_code=400, detail="The uploaded file is empty")
 
     try:
+        # Handle rerun: clear existing data if requested
+        if rerun:
+            file_hash = HTRService.calculate_sha256(img_bytes)
+            if service.db.is_available:
+                await service.db.clear_image_data(file_hash)
+                logger.info(f"Rerun: Cleared existing data for hash {file_hash[:16]}...")
+
         result = await service.process_image(
             image_input=img_bytes,
             doc_type=doc_type,
-            rerun=rerun,
             alternative=alternative,
-            mode=mode,
             merge_lines=merge_lines
         )
         return result

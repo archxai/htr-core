@@ -1,5 +1,4 @@
 services:
-  # HTR API Service: Handles real-time requests
   htr-api:
     image: archxai/htr-core:latest
     container_name: htr-api
@@ -9,14 +8,17 @@ services:
     ports:
       - "8081:8081"
     env_file:
-      - ./htr_core/.env # Load environment variables for DB and MinIO
+      - ./htr_core/.env
+    environment:
+      - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
+      - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
     volumes:
-      - ./testfiles:/app/testfiles # Mount local images for processing
+      - ./testfiles:/app/testfiles
+      - ./htr_models:/root/.cache/huggingface
     networks:
-      - archxai-internal # Join the shared infrastructure network
+      - archxai-internal
     command: ["python", "api.py"]
 
-  # HTR CLI Service: Handles batch processing of folders
   htr-cli:
     image: archxai/htr-core:latest
     container_name: htr-cli-batch
@@ -25,13 +27,17 @@ services:
       dockerfile: Dockerfile
     env_file:
       - ./htr_core/.env
+    environment:
+      - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
+      - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
     volumes:
-      - ./images:/images:ro # Mount source images as read-only
+      - ./images:/images:ro
+      - ./htr_models:/root/.cache/huggingface
     networks:
-      - archxai-internal # Join the shared infrastructure network
+      - archxai-internal
     command: ["python", "cli.py", "/images", "--lang", "Finnish"]
 
-# Use the external network created by the db-core project
+    # Use the external network created by the db-core project
 networks:
   archxai-internal:
     external: true

@@ -1,24 +1,74 @@
-"""Language configuration loader for dynamic HTR language extension using JSON format."""
+"""
+Configuration module for HTR Core.
+Loads language definitions from JSON and validates HuggingFace repos.
+"""
 import json
 import logging
 import os
 import threading
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
-from transformers import AutoConfig
-from datetime import datetime
+from typing import Dict, Tuple, Optional, Any
 
 logger = logging.getLogger("htr_core.config")
 
-# Default built-in languages
-DEFAULT_LANGUAGES: Dict[str, Tuple[str, Optional[str]]] = {
-    "estonian": ("Kansallisarkisto/estonian-large-handwritten", "Estonian 19th-century manuscripts"),
-    "finnish": ("Kansallisarkisto/multicentury-htr-model", "Finnish multi-century HTR"),
-    "swedish": ("Kansallisarkisto/multicentury-htr-model", "Swedish multi-century HTR"),
-    "latvian": ("Kansallisarkisto/latvian-large-handwritten", "Latvian historical texts"),
-}
+# =============================================================================
+# SEGMENTATION THRESHOLDS (Demo-matching)
+# =============================================================================
 
-# Configuration: JSON-only (removed .txt support)
+SEGMENTATION_MAX_SIZE = 768
+SEGMENTATION_CONFIDENCE_THRESHOLD = 0.15
+SEGMENTATION_LINE_PERCENTAGE_THRESHOLD = 7e-05  # 0.007% of image
+SEGMENTATION_REGION_PERCENTAGE_THRESHOLD = 7e-05
+SEGMENTATION_LINE_IOU = 0.3
+SEGMENTATION_REGION_IOU = 0.3
+SEGMENTATION_LINE_OVERLAP_THRESHOLD = 0.5
+SEGMENTATION_REGION_OVERLAP_THRESHOLD = 0.5
+
+# Class IDs for segmentation model
+SEGMENTATION_CLASS_ID_REGION = 1
+SEGMENTATION_CLASS_ID_LINE = 2
+
+# =============================================================================
+# RECOGNITION SETTINGS
+# =============================================================================
+
+RECOGNITION_BATCH_SIZE = 10
+RECOGNITION_IMG_HEIGHT = 192
+RECOGNITION_IMG_WIDTH = 1024
+RECOGNITION_MAX_LENGTH = 128
+
+# =============================================================================
+# IMAGE ENHANCEMENT (External API Only)
+# =============================================================================
+
+# Confidence threshold for triggering enhancement retry
+CONFIDENCE_RETRY_THRESHOLD = 0.15
+
+# External image-enhance microservice endpoints
+IMAGE_ENHANCE_URL = os.getenv("IMAGE_ENHANCE_URL", "http://image-enhance-archxai/enhance")
+IMAGE_ENHANCE_URL_ALL = os.getenv("IMAGE_ENHANCE_URL_ALL", "http://image-enhance-archxai/enhance/all")
+IMAGE_ENHANCE_TIMEOUT = float(os.getenv("IMAGE_ENHANCE_TIMEOUT", "10.0"))
+
+# Default detection model (used by all languages)
+DEFAULT_DETECTION_REPO_ID = "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl"
+DEFAULT_DETECTION_FILENAME = "checkpoint_best_total.pth"
+
+# =============================================================================
+# PREPROCESSING CONFIGURATION (External API)
+# =============================================================================
+
+PREPROCESSING_ENABLED = os.getenv("PREPROCESSING_ENABLED", "true").lower() == "true"
+PREPROCESS_URL = os.getenv("PREPROCESS_URL", "http://image-enhance-archxai/preprocess")
+PREPROCESS_TIMEOUT = float(os.getenv("PREPROCESS_TIMEOUT", "30.0"))
+PREPROCESSING_METHOD = os.getenv("PREPROCESSING_METHOD", "denoise")  # denoise, denoise_strong, stretch, none
+
+# Debug mode
+DEBUG_MODE = os.getenv("DEBUG_LOGS", "false").lower() == "true"
+
+# =============================================================================
+# CACHE CONFIGURATION
+# =============================================================================
+
 LANGUAGES_FILE = os.getenv("HTR_LANGUAGES_FILE", "languages.json")
 CACHE_DIR = Path(os.getenv("HTR_CACHE_DIR", ".htr_cache"))
 VALIDATION_CACHE_FILE = CACHE_DIR / "validation_cache.json"
@@ -27,6 +77,25 @@ VALIDATION_CACHE_FILE = CACHE_DIR / "validation_cache.json"
 _CACHE_LOCK = threading.Lock()
 _VALIDATION_CACHE: Optional[Dict[str, Dict[str, Any]]] = None
 
+# =============================================================================
+# DEFAULT LANGUAGE REPOS
+# =============================================================================
+
+DEFAULT_LANGUAGE_REPOS: Dict[str, str] = {
+    "estonian": "Kansallisarkisto/estonian-large-handwritten",
+    "finnish": "Kansallisarkisto/multicentury-htr-model",
+    "swedish": "Kansallisarkisto/multicentury-htr-model",
+    "latvian": "Kansallisarkisto/latvian-large-handwritten",
+}
+
+# Global caches (populated at runtime)
+_LANGUAGE_MAP: Optional[Dict[str, Dict[str, Any]]] = None
+_LANGUAGE_REPO_MAP: Optional[Dict[str, str]] = None
+
+
+# =============================================================================
+# CACHE FUNCTIONS
+# =============================================================================
 
 def _ensure_cache_dir() -> Path:
     """Ensure the cache directory exists."""
@@ -90,81 +159,95 @@ def _validate_repo_metadata(repo_id: str) -> Dict[str, Any]:
     """
     cache = _load_validation_cache()
     
-    # Check cache first
     if repo_id in cache:
         entry = cache[repo_id]
-        # Keep cached entries for 7 days
-        cache_age_days = 7
-        if entry.get("valid", False) or (datetime.now().timestamp() - entry.get("timestamp", 0) < cache_age_days * 86400):
-            logger.debug(f"Cache hit for '{repo_id}'")
+        if entry.get("valid"):
             return entry
-    
-    # Not in cache or expired - perform validation
-    logger.debug(f"Cache miss for '{repo_id}' - validating via Hugging Face API")
-    entry = {
-        "valid": False,
-        "repo_id": repo_id,
-        "model_type": None,
-        "architecture": None,
-        "transformers_version": None,
-        "timestamp": int(datetime.now().timestamp()),
-    }
     
     try:
-        # Fetch config (lightweight, no model download)
-        config = AutoConfig.from_pretrained(repo_id, trust_remote_code=True)
+        from huggingface_hub import model_info
+        info = model_info(repo_id)
         
-        # Validate that it's a VisionEncoderDecoderModel-based architecture
-        mro = [str(base) for base in config.__class__.__mro__]
-        is_vision_decoder = any("VisionEncoderDecoder" in str(base) for base in config.__class__.__mro__)
+        # Check for ONNX files
+        onnx_files = [f.rfilename for f in info.siblings if f.rfilename.endswith(".onnx")]
+        has_onnx = len(onnx_files) > 0
         
-        if not is_vision_decoder:
-            logger.warning(f"Repo '{repo_id}' is not a VisionEncoderDecoderModel - skipping")
-            return entry
+        # Check for PyTorch files
+        pt_files = [f.rfilename for f in info.siblings if f.rfilename.endswith(".bin") or f.rfilename.endswith(".safetensors")]
+        has_pytorch = len(pt_files) > 0
         
-        # Extract metadata
-        entry.update({
+        entry = {
             "valid": True,
-            "model_type": getattr(config, "model_type", None),
-            "architecture": config.architectures[0] if hasattr(config, "architectures") and config.architectures else None,
-            "transformers_version": getattr(config, "transformers_version", None),
-        })
+            "model_type": info.modelId,
+            "tags": info.tags,
+            "has_onnx": has_onnx,
+            "has_pytorch": has_pytorch,
+            "files": [f.rfilename for f in info.siblings]
+        }
         
         # Update cache
         cache[repo_id] = entry
         _save_validation_cache()
         
+        logger.info(f"✓ Validated repo '{repo_id}' - ONNX: {has_onnx}, PyTorch: {has_pytorch}")
+        return entry
+        
     except Exception as e:
         logger.warning(f"Invalid Hugging Face repo for language '{repo_id}': {e}")
-    
-    return entry
+        
+        entry = {"valid": False, "error": str(e)}
+        cache[repo_id] = entry
+        _save_validation_cache()
+        
+        return entry
 
 
-def load_custom_languages(path: str = LANGUAGES_FILE) -> Dict[str, Tuple[str, Optional[str]]]:
+def clear_validation_cache() -> int:
+    """Clear the validation cache and return number of entries removed."""
+    global _VALIDATION_CACHE
+    with _CACHE_LOCK:
+        count = len(_VALIDATION_CACHE) if _VALIDATION_CACHE else 0
+        _VALIDATION_CACHE = {}
+        
+        if VALIDATION_CACHE_FILE.exists():
+            try:
+                VALIDATION_CACHE_FILE.unlink()
+                logger.info(f"Cleared validation cache file")
+            except Exception as e:
+                logger.warning(f"Could not clear cache file: {e}")
+        
+        return count
+
+
+# =============================================================================
+# LANGUAGE LOADING
+# =============================================================================
+
+def load_custom_languages(path: str = LANGUAGES_FILE) -> Dict[str, Dict[str, Any]]:
     """
-    Load language mappings from a .json file.
+    Load language mappings from a JSON file.
     
     File format:
-        {
-            "estonian": {
-                "repo": "Kansallisarkisto/estonian-large-handwritten",
-                "description": "Estonian 19th-century manuscripts"
-            },
-            "cyrillic": "Kansallisarkisto/cyrillic-large-handwritten-onnx"
+    {
+        "estonian": {
+            "repo": "Kansallisarkisto/estonian-large-handwritten",
+            "description": "Estonian 19th-century manuscripts",
+            "onnx": false
         }
-
-    Returns: Dict[language_name, (repo_id, description)]
+    }
+    
+    Returns: Dict[language_name, {repo, description, onnx}]
     """
-    custom_langs: Dict[str, Tuple[str, Optional[str]]] = {}
+    custom_langs: Dict[str, Dict[str, Any]] = {}
     file_path = Path(path)
-
+    
     if not file_path.exists():
         raise FileNotFoundError(
             f"Required configuration file not found: '{path}'. "
             f"Please create 'languages.json' in your project root with language definitions. "
             f"See htr-core README for format."
         )
-
+    
     logger.info(f"Loading custom languages from '{file_path}'...")
     
     try:
@@ -178,125 +261,101 @@ def load_custom_languages(path: str = LANGUAGES_FILE) -> Dict[str, Tuple[str, Op
             )
         
         for lang_name, repo_spec in data.items():
-            # Skip comments or special keys
-            if lang_name.startswith("_") or lang_name.startswith("#"):
-                continue
-            
-            lang_name = lang_name.lower().strip()
-            repo_id: str
-            description: Optional[str] = None
-            
             if isinstance(repo_spec, str):
-                # Simple format: "language": "repo_id"
-                repo_id = repo_spec
+                # Simple format: "repo_id"
+                custom_langs[lang_name] = {
+                    "repo": repo_spec,
+                    "description": None,
+                    "onnx": False
+                }
             elif isinstance(repo_spec, dict):
-                # Extended format: "language": {"repo": "id", "description": "..."}
-                repo_id = repo_spec.get("repo", "").strip()
-                description = repo_spec.get("description")
-                if not repo_id:
-                    raise ValueError(f"Entry for '{lang_name}' missing 'repo' field in '{path}'")
+                custom_langs[lang_name] = {
+                    "repo": repo_spec.get("repo", ""),
+                    "description": repo_spec.get("description"),
+                    "onnx": repo_spec.get("onnx", False)
+                }
             else:
-                raise ValueError(
-                    f"Entry for '{lang_name}' has invalid type: {type(repo_spec).__name__}. "
-                    "Expected string or object with 'repo' field."
-                )
-            
-            # Validate the repo
-            metadata = _validate_repo_metadata(repo_id)
-            if not metadata["valid"]:
-                raise ValueError(
-                    f"Repo for language '{lang_name}' is invalid: '{repo_id}'. "
-                    "Ensure it's a valid TrOCR model (VisionEncoderDecoder) on Hugging Face."
-                )
-            
-            custom_langs[lang_name] = (repo_id, description)
-            logger.info(f"✅ Added custom language: '{lang_name}' → '{repo_id}'")
-            
-    except (json.JSONDecodeError, IOError, ValueError) as e:
-        logger.error(f"Failed to parse languages file at '{path}': {e}")
-        raise
-
-    return custom_langs
-
-
-def get_language_map() -> Dict[str, str]:
-    """
-    Get final merged language map: built-in + custom.
-    Only returns {lang: repo_id} — descriptions are logged at load time.
-    """
-    custom = load_custom_languages()
+                logger.warning(f"Invalid spec for language '{lang_name}', skipping")
+        
+        logger.info(f"Loaded {len(custom_langs)} languages from '{path}'")
+        return custom_langs
     
-    # Validate built-in repos too
-    validated_builtin: Dict[str, str] = {}
-    for lang, (repo, _) in DEFAULT_LANGUAGES.items():
-        metadata = _validate_repo_metadata(repo)
-        if metadata["valid"]:
-            validated_builtin[lang] = repo
-        else:
-            logger.warning(f"Builtin language '{lang}' has invalid repo '{repo}' - skipping")
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid JSON in '{path}': {e}")
+
+
+def _build_language_maps() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+    """
+    Build both language maps:
+    1. Full config map (dict values) - for API responses
+    2. Repo-only map (string values) - for HTR processor
     
-    return {**validated_builtin, **{k: v[0] for k, v in custom.items()}}
+    Returns: (full_config_map, repo_only_map)
+    """
+    global _LANGUAGE_MAP, _LANGUAGE_REPO_MAP
+    
+    # Start with defaults
+    full_map: Dict[str, Dict[str, Any]] = {}
+    repo_map: Dict[str, str] = DEFAULT_LANGUAGE_REPOS.copy()
+    
+    # Load and merge custom languages
+    try:
+        custom_langs = load_custom_languages(LANGUAGES_FILE)
+        for lang_name, lang_info in custom_langs.items():
+            lang_key = lang_name.lower()
+            
+            # Update full config map
+            full_map[lang_key] = lang_info
+            
+            # Update repo-only map (extract repo from config)
+            if lang_info.get("repo"):
+                repo_map[lang_key] = lang_info["repo"]
+    except FileNotFoundError:
+        logger.info(f"No custom languages file at '{LANGUAGES_FILE}', using defaults only")
+    except Exception as e:
+        logger.warning(f"Error loading custom languages: {e}")
+    
+    return full_map, repo_map
+
+
+# Initialize both maps at module load time
+_LANGUAGE_MAP, _LANGUAGE_REPO_MAP = _build_language_maps()
+
+# Aliases for backward compatibility
+LANGUAGE_MAP = _LANGUAGE_MAP
+LANGUAGE_REPO_MAP = _LANGUAGE_REPO_MAP
+
+
+# =============================================================================
+# PUBLIC API
+# =============================================================================
+
+def get_language_map() -> Dict[str, Dict[str, Any]]:
+    """Get the full language configuration map (dict values)."""
+    return _LANGUAGE_MAP
+
+
+def get_language_repo_map() -> Dict[str, str]:
+    """Get the language-to-repo mapping (string values only)."""
+    return _LANGUAGE_REPO_MAP
+
+
+def get_repo_for_language(language: str) -> Optional[str]:
+    """Get the HuggingFace repo for a language."""
+    lang_lower = language.lower()
+    return _LANGUAGE_REPO_MAP.get(lang_lower)
+
+
+def is_onnx_model(language: str) -> bool:
+    """Check if the model for a language uses ONNX format."""
+    lang_lower = language.lower()
+    lang_info = _LANGUAGE_MAP.get(lang_lower)
+    return lang_info.get("onnx", False) if lang_info else False
 
 
 def get_language_descriptions() -> Dict[str, Optional[str]]:
-    """Return {lang: description} for documentation/debugging."""
-    custom = load_custom_languages()
-    return {**DEFAULT_LANGUAGES, **custom}
-
-
-def list_languages_with_metadata() -> Dict[str, Dict[str, Any]]:
-    """
-    Get full language metadata including validation details.
-    Returns: {lang: {"repo": repo_id, "description": str, "validated": bool, ...}}
-    """
-    result: Dict[str, Dict[str, Any]] = {}
-    
-    # Process built-in languages
-    for lang, (repo, desc) in DEFAULT_LANGUAGES.items():
-        metadata = _validate_repo_metadata(repo)
-        result[lang] = {
-            "repo": repo,
-            "description": desc,
-            "validated": metadata["valid"],
-            "model_type": metadata.get("model_type"),
-            "architecture": metadata.get("architecture"),
-        }
-    
-    # Process custom languages
-    custom = load_custom_languages()
-    for lang, (repo, desc) in custom.items():
-        metadata = _validate_repo_metadata(repo)
-        result[lang] = {
-            "repo": repo,
-            "description": desc,
-            "validated": metadata["valid"],
-            "model_type": metadata.get("model_type"),
-            "architecture": metadata.get("architecture"),
-        }
-    
-    return result
-
-
-def clear_validation_cache() -> int:
-    """Clear the validation cache and return number of entries removed."""
-    global _VALIDATION_CACHE
-    count = 0
-    
-    with _CACHE_LOCK:
-        if _VALIDATION_CACHE:
-            count = len(_VALIDATION_CACHE)
-            _VALIDATION_CACHE.clear()
-        
-        cache_path = VALIDATION_CACHE_FILE
-        if cache_path.exists():
-            try:
-                cache_path.unlink()
-                logger.info(f"Cleared validation cache at '{cache_path}'")
-            except IOError as e:
-                logger.warning(f"Could not delete cache file '{cache_path}': {e}")
-    
-    return count
-
-
-# ✅ Re-export for convenience (e.g., FastAPI enum building)
-LANGUAGE_MAP = get_language_map()
+    """Get descriptions for all languages."""
+    return {
+        lang: info.get("description") 
+        for lang, info in _LANGUAGE_MAP.items()
+    }
