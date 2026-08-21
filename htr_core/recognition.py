@@ -5,7 +5,7 @@ Supports both PyTorch and ONNX models with automatic detection.
 import os
 import logging
 from threading import Lock
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, List
 
 import numpy as np
 import torch
@@ -14,6 +14,8 @@ from PIL import Image
 from huggingface_hub import snapshot_download
 from transformers import TrOCRProcessor, VisionEncoderDecoderConfig, VisionEncoderDecoderModel
 from transformers.models.vit.modeling_vit import ViTEmbeddings, ViTPatchEmbeddings
+
+from .config import ONNX_THREADS, HTR_BATCH_SIZE
 
 logger = logging.getLogger("htr_core.recognition")
 
@@ -212,7 +214,13 @@ class TextRecognitionONNX:
         
         sess_options = onnxruntime.SessionOptions()
         sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
-        sess_options.intra_op_num_threads = 4
+        
+        # Use configured thread count for better CPU utilization
+        sess_options.intra_op_num_threads = ONNX_THREADS
+        sess_options.inter_op_num_threads = min(4, max(1, ONNX_THREADS // 2))
+        
+        # Enable parallel execution for operators that support it
+        sess_options.execution_mode = onnxruntime.ExecutionMode.ORT_PARALLEL
         
         print(f"Loading ONNX encoder from {encoder_path}...")
         self.encoder = onnxruntime.InferenceSession(encoder_path, sess_options=sess_options, providers=providers)
@@ -220,7 +228,7 @@ class TextRecognitionONNX:
         print(f"Loading ONNX decoder from {decoder_path}...")
         self.decoder = onnxruntime.InferenceSession(decoder_path, sess_options=sess_options, providers=providers)
         
-        print(f"✓ ONNX models loaded | Providers: {providers}")
+        print(f"✓ ONNX models loaded | Providers: {providers} | Threads: {ONNX_THREADS}")
         logger.info(f"✓ ONNX recognition model loaded: {self.model_path}")
     
     def recognize_single_line(self, image: Image.Image) -> Tuple[str, float]:
@@ -239,13 +247,34 @@ class TextRecognitionONNX:
             logger.error(f"ONNX recognition failed: {e}")
             return "", 0.0
     
+    def recognize_batch(self, images: List[Image.Image]) -> List[Tuple[str, float]]:
+        """
+        Recognize multiple line images in batch.
+        
+        For ONNX, this processes images sequentially but benefits from
+        the increased thread count configured for the session.
+        """
+        if not images:
+            return []
+        
+        results = []
+        for img in images:
+            text, conf = self.recognize_single_line(img)
+            results.append((text, conf))
+        
+        return results
+    
     def get_model_metadata(self) -> Dict[str, Any]:
         """Get model metadata."""
         return {
             "model_id": self.model_path,
             "architecture": "VisionEncoderDecoder (ONNX)",
             "format": "ONNX",
-            "version_string": f"{self.model_path}@onnx"
+            "version_string": f"{self.model_path}@onnx",
+            "thread_config": {
+                "intra_op": ONNX_THREADS,
+                "inter_op": min(4, max(1, ONNX_THREADS // 2))
+            }
         }
 
 
@@ -326,6 +355,61 @@ class TextRecognitionPyTorch:
         confidence = float(np.mean(token_probs)) if token_probs else 0.0
         return stripped_text, confidence
     
+    def recognize_batch(self, images: List[Image.Image]) -> List[Tuple[str, float]]:
+        """
+        Recognize multiple line images in a single batch for better CPU utilization.
+        
+        PyTorch can process multiple images in parallel through batch matrix operations,
+        which is more efficient than sequential processing.
+        """
+        if not images:
+            return []
+        
+        results = []
+        batch_size = min(HTR_BATCH_SIZE, len(images))
+        
+        for i in range(0, len(images), batch_size):
+            batch = images[i:i + batch_size]
+            
+            # Prepare batch inputs
+            pixel_values = self.processor(batch, return_tensors="pt").pixel_values.to(self.device)
+            
+            # Generate with scores for confidence calculation
+            outputs = self.model.generate(
+                pixel_values,
+                max_new_tokens=128,
+                use_cache=True,
+                return_dict_in_generate=True,
+                output_scores=True
+            )
+            
+            # Decode batch
+            texts = self.processor.batch_decode(outputs.sequences, skip_special_tokens=True)
+            
+            # Calculate confidence for each image in batch
+            for j, (generated_ids, text) in enumerate(zip(outputs.sequences, texts)):
+                stripped_text = text.strip()
+                if not stripped_text:
+                    results.append(("", 0.0))
+                    continue
+                
+                # Calculate confidence from token probabilities
+                eos_token_id = self.model.config.eos_token_id
+                token_probs = []
+                
+                for t in range(min(len(outputs.scores), len(generated_ids) - 1)):
+                    token_id = generated_ids[t + 1]
+                    if token_id == eos_token_id:
+                        break
+                    logits = outputs.scores[t][j]
+                    prob = F.softmax(logits, dim=-1)[token_id].item()
+                    token_probs.append(prob)
+                
+                confidence = float(np.mean(token_probs)) if token_probs else 0.0
+                results.append((stripped_text, confidence))
+        
+        return results
+    
     def get_model_metadata(self) -> Dict[str, Any]:
         """Get model metadata for versioning."""
         config = self.model.config
@@ -334,7 +418,8 @@ class TextRecognitionPyTorch:
             "architecture": getattr(config, "architectures", ["unknown"])[0],
             "transformers_version": getattr(config, "transformers_version", "unknown"),
             "format": "PyTorch",
-            "version_string": f"{getattr(config, '_name_or_path', 'unknown')}@{getattr(config, 'transformers_version', 'unknown')}"
+            "version_string": f"{getattr(config, '_name_or_path', 'unknown')}@{getattr(config, 'transformers_version', 'unknown')}",
+            "batch_support": True
         }
 
 
@@ -424,10 +509,16 @@ class TextRecognition:
     
     def recognize_batch(
         self,
-        images: list[Image.Image]
-    ) -> list[Tuple[str, float]]:
-        """Recognize text from a batch of line images."""
-        return [self.recognize_single_line(img) for img in images]
+        images: List[Image.Image]
+    ) -> List[Tuple[str, float]]:
+        """
+        Recognize text from a batch of line images.
+        
+        Uses native batch processing for better CPU/GPU utilization.
+        For ONNX: processes sequentially with multi-threading
+        For PyTorch: processes in parallel batches
+        """
+        return self._recognizer.recognize_batch(images)
     
     def get_model_metadata(self) -> Dict[str, Any]:
         """Get model metadata for versioning."""

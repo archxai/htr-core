@@ -53,6 +53,29 @@ IMAGE_ENHANCE_TIMEOUT = float(os.getenv("IMAGE_ENHANCE_TIMEOUT", "10.0"))
 DEFAULT_DETECTION_REPO_ID = "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl"
 DEFAULT_DETECTION_FILENAME = "checkpoint_best_total.pth"
 
+
+# =============================================================================
+# CPU/THREADING CONFIGURATION
+# =============================================================================
+
+# Number of threads for PyTorch (0 = auto-detect)
+HTR_THREADS = int(os.getenv("HTR_THREADS", min(32, os.cpu_count() or 8)))
+
+# Number of threads for ONNX Runtime
+ONNX_THREADS = int(os.getenv("ONNX_THREADS", min(16, os.cpu_count() or 4)))
+
+# Number of threads for OpenCV
+CV2_THREADS = int(os.getenv("CV2_THREADS", min(16, os.cpu_count() or 4)))
+
+# Batch size for parallel line recognition
+HTR_BATCH_SIZE = int(os.getenv("HTR_BATCH_SIZE", "8"))
+
+# Enable parallel line processing
+HTR_PARALLEL_LINES = os.getenv("HTR_PARALLEL_LINES", "true").lower() == "true"
+
+# Minimum lines to trigger parallel processing
+HTR_PARALLEL_THRESHOLD = int(os.getenv("HTR_PARALLEL_THRESHOLD", "4"))
+
 # =============================================================================
 # PREPROCESSING CONFIGURATION (External API)
 # =============================================================================

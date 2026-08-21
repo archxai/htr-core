@@ -12,6 +12,8 @@ services:
     environment:
       - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
       - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
+      - PUBLIC_URL=true
+      - NGROK_AUTHTOKEN=3IApl817YPmIMiTu5oVtDQ4BW1K_4hBj1pW5UnsGHFHJ4a4bu
     volumes:
       - ./testfiles:/app/testfiles
       - ./htr_models:/root/.cache/huggingface
@@ -37,7 +39,6 @@ services:
       - archxai-internal
     command: ["python", "cli.py", "/images", "--lang", "Finnish"]
 
-    # Use the external network created by the db-core project
 networks:
   archxai-internal:
     external: true

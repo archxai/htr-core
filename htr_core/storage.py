@@ -1,16 +1,24 @@
+"""
+MinIO Storage Handler for ArchXAI HTR.
+"""
 import os
 import logging
 from pathlib import Path
 from typing import Union
+from dotenv import load_dotenv
 from minio import Minio
 from io import BytesIO
 from PIL import Image
 
+# Load environment variables FIRST, before any defaults are read
+load_dotenv()
+
 logger = logging.getLogger("htr_core.storage")
+
 
 class MinIOStorageHandler:
     def __init__(self):
-        # Retrieves values from the .env file
+        # Credentials are now properly loaded from .env via load_dotenv() above
         self.access_key = os.getenv("MINIO_ROOT_USER", "archxai_admin")
         self.secret_key = os.getenv("MINIO_ROOT_PASSWORD", "archxai_secure_password_123")
         self.endpoint = os.getenv("MINIO_ENDPOINT", "localhost:9000")
@@ -21,7 +29,7 @@ class MinIOStorageHandler:
                 self.endpoint,
                 access_key=self.access_key,
                 secret_key=self.secret_key,
-                secure=False 
+                secure=False
             )
             logger.info(f"MinIO client initialized. Endpoint: {self.endpoint}")
         except Exception as e:
@@ -42,13 +50,14 @@ class MinIOStorageHandler:
 
     def upload_image(self, image_input: Union[str, Path, bytes, Image.Image], file_hash: str) -> str:
         object_name = f"{file_hash}.jpg"
-        # ✅ Skip if already exists in MinIO
+        
+        # Skip if already exists in MinIO
         try:
             if self.client.stat_object(self.bucket_name, object_name):
                 logger.info(f"Image {file_hash[:10]} already in MinIO. Skipping upload.")
                 return object_name
-        except Exception as e:
-            # Object doesn’t exist — proceed with upload
+        except Exception:
+            # Object doesn't exist — proceed with upload
             pass
 
         try:
@@ -72,12 +81,21 @@ class MinIOStorageHandler:
             logger.error(f"MinIO upload failed for {object_name}: {e}")
             raise
 
-    def delete_image(self, object_name: str):
-        """Deletes an image from MinIO."""
+    def delete_image(self, object_name: str) -> bool:
+        """
+        Deletes an image from MinIO.
+        
+        Returns:
+            True if deletion succeeded or object didn't exist.
+            False if deletion failed.
+        """
         try:
             self.client.remove_object(self.bucket_name, object_name)
+            logger.info(f"Deleted object {object_name} from MinIO")
+            return True
         except Exception as e:
-            logger.warning(f"Could not delete object {object_name} from MinIO: {e}")
+            logger.error(f"Failed to delete object {object_name} from MinIO: {e}")
+            return False
 
     def get_public_url(self, object_name: str) -> str:
         """Returns the public URL for an image."""

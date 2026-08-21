@@ -4,43 +4,34 @@ version = "0.3.0"
 description = "High-performance Core engine for Handwritten Text Recognition using RF-DETR and TrOCR, with integrated API and Database support"
 readme = "readme.md"
 requires-python = ">=3.10"
-
 dependencies = [
-
     # --- Core ML ---
     "torch>=2.0.0",
     "torchvision>=0.15.0",
     "transformers>=5.0.0",
     "rfdetr>=0.1.0",
     "onnxruntime-gpu>=1.15.0",  # Added for ONNX support
-    
+
     # --- Image Processing ---
     "Pillow>=10.0.0",
     "opencv-python-headless>=4.10.0",
     "shapely>=2.0.0",  # Added for polygon validation
-    
+
     # --- Storage & Database ---
     "asyncpg>=0.28.0",
     "minio>=7.0.0",
     "python-dotenv>=1.0.0",
-    
+
     # --- HTTP Client ---
     "fastapi",
     "python-multipart",
     "uvicorn",
     "httpx>=0.24.0",
     "huggingface-hub>=0.16.0",
-    
+
     # --- Utilities ---
     "pydantic>=2.0.0",
-]
 
-[project.optional-dependencies]
-dev = [
-    "pytest",
-    "pytest-asyncio",
-    "black",
-    "isort",
-    "mypy",
-    "httpx",
+    # --- Public URL Tunneling (dev/demo) ---
+    "pyngrok>=7.0.0",
 ]
