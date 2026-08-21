@@ -9,7 +9,7 @@ from htr_core.core import LANGUAGE_MAP
 from htr_core.exceptions import HTRCoreError
 from htr_core.config import list_languages_with_metadata, clear_validation_cache
 
-# Loggausasetukset
+# Logging settings
 logging.basicConfig(
     level=logging.INFO, 
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -28,7 +28,8 @@ async def run_pipeline(args):
     
     try:
         print(f"[*] Loading HTR models for language: {args.lang}...")
-        service = HTRService(language=args.lang, device=args.device, mode=args.mode)
+        # Note: mode is NOT passed to constructor anymore - it goes to process_image()
+        service = HTRService(language=args.lang, device=args.device)
         print("[*] Connecting to ArchXAI PostgreSQL database...")
         await service.start()
         print("[+] System ready.")
@@ -36,7 +37,7 @@ async def run_pipeline(args):
         logger.critical(f"Critical failure: {e}")
         sys.exit(1)
 
-    # Tiedostojen haku
+    # File search
     if input_path.is_dir():
         extensions = ['*.jpg', '*.jpeg', '*.png', '*.tif', '*.tiff', '*.bmp']
         files_to_process = []
@@ -61,17 +62,18 @@ async def run_pipeline(args):
     for img_path in files_to_process:
         print(f"\n>>> Processing: {img_path.name}")
         try:
-            # KUTSU: Nyt välitetään sekä rerun että alternative parametrit
+            # Pass mode to process_image() instead of constructor (matches api.py)
             result = await service.process_image(
                 img_path, 
                 doc_type=args.doc_type, 
                 rerun=args.rerun, 
-                alternative=args.alternative
+                alternative=args.alternative,
+                mode=args.mode
             )
 
             if result["status"] == "skipped":
                 print(f"[S] Image already processed. Skipping.")
-                # Tulostetaan lyhyt pätkä tekstistä, jotta käyttäjä näkee mitä on jo olemassa
+                # Print a short preview of the text so the user can see what already exists
                 print(f"    Preview: {result['text'][:100]}...") 
                 skipped_count += 1
                 continue
@@ -91,13 +93,13 @@ async def run_pipeline(args):
                     print(f" Lines per second:{m['lines_per_sec']:.2f} lines/s")
                     print("="*30)
 
-                # Export tiedostoon jos hakemisto on annettu
+                # Export to file if output directory is specified
                 if args.output_dir:
                     out_dir = Path(args.output_dir)
                     out_dir.mkdir(parents=True, exist_ok=True)
                     lines = result.get("lines", [])
                     full_text = "\n".join([f"{i+1:02d}. {l['text']}" for i, l in enumerate(lines)])
-                    # Tiedostonimeen lisätään malliversio, jotta eri mallit eivät ylikirjoita toisiaan
+                    # Add model version to filename so different models don't overwrite each other
                     model_slug = result.get('model_version', 'default').replace('/', '_').replace('@', '_')
                     out_file = out_dir / f"{img_path.stem}_{model_slug}.txt"
                     out_file.write_text(full_text, encoding="utf-8")
@@ -130,16 +132,17 @@ def main():
     # Use available languages from LANGUAGE_MAP for dynamic choices
     lang_choices = [l.capitalize() for l in available_langs]
     parser.add_argument("--lang", choices=lang_choices, default="Finnish", help="Language of the text")
-    parser.add_argument("--mode", choices=["Fast", "Balanced", "Detailed"], default="Balanced", help="Inference mode")
+    parser.add_argument("--mode", choices=["Fast", "Balanced", "Accurate"], default="Balanced", 
+                        help="Inference confidence mode (Fast, Balanced, Accurate)")
     parser.add_argument("--device", default=None, help="Device to use (e.g. 'cuda' or 'cpu')")
     parser.add_argument("--output-dir", help="Directory to save .txt exports")
     parser.add_argument("--doc-type", default="Historical_Manuscript", help="Document category for DB")
     
-    # Toiminnalliset liput
+    # Functional flags
     parser.add_argument("--rerun", action="store_true", help="Force re-process: delete previous DB and MinIO data")
     parser.add_argument("--alternative", action="store_true", help="Allow storing new results for the same image using a different model")
     
-    # New utility commands
+    # Utility commands
     parser.add_argument("--list-langs", action="store_true", help="List all available languages with metadata")
     parser.add_argument("--clear-cache", action="store_true", help="Clear model validation cache")
     

@@ -1,154 +1,146 @@
-# 🚀 ArchXAI HTR Core - Quick Start
+# 🚀 ArchXAI HTR Core
 
-## 🐍 Set Up Your Environment
+Handwritten Text Recognition API for historical manuscripts.
 
-**Requirement**: Python **3.11+** (required for `transformers` 4.40+ and `tokenizers` compatibility)
+## 🐳 Quick Start
 
-### Option A: Python venv (recommended for most users)
+### 1. Start the needed base infrastructure
+
+Includes PostgreSQL and MinIO for storage, Adminer for managing PostgreSQL, and a language detection service.
+
 ```bash
-python3.11 -m venv venv  # or python3.12
-source venv/bin/activate  # Linux/macOS
-# OR on Windows:
-venv\Scripts\activate
+git clone https://github.com/archxai/db-core
+cd db-core
+docker compose up -d
 ```
 
-### Option B: Conda (recommended for GPU users)
-```bash
-conda create -n htr-core python=3.11
-conda activate htr-core
-# OR
-conda create -n htr-core python=3.12
-conda activate htr-core
+Services should be started and accessible at: (replace `localhost` with your IP if using remote)
+
+| Service | URL | Description |
+|---------|-----|-------------|
+| PostgreSQL | `localhost:5432` | Database |
+| MinIO | `localhost:9000` | Image storage |
+| MinIO Console | `http://localhost:9001` | Storage GUI |
+| Adminer | `http://localhost:8080` | Database GUI |
+| Langdetect API | `http://localhost:8101` | Language detection |
+
+### 2. Configure HTR Core
+
+The repository includes a default `.env` file in `htr_core/` and a `docker-compose.yaml`. These are pre-configured to match the default db-core settings.
+
+> **Note:** If you have modified the db-core `.env` file, update the HTR Core configuration accordingly.
+
+**Environment variables** (`htr_core/.env`):
+```env
+DB_HOST=postgres
+DB_PORT=5432
+DB_NAME=archxai_db
+DB_USER=archxai_user
+DB_PASS=archxai_pass123
+MINIO_ROOT_USER=archxai_admin
+MINIO_ROOT_PASSWORD=archxai_secure_password_123
+MINIO_ENDPOINT=minio:9000
 ```
 
-> 💡 **Why?** PyTorch dependencies are heavy and version-specific. A clean environment prevents conflicts with system Python packages.
 
-## ✅ Prerequisites
 
-1. **PyTorch** (install *before* other dependencies):
-   ```bash
-   # GPU (CUDA 12.1)
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-   # CPU only
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-   ```
+### 3. Start Services
 
-2. **Infrastructure** (PostgreSQL + MinIO):
-   ```bash
-   git clone https://github.com/archxai/db-core
-   cd db-core
-   ```
-
-   **Start the services**:
-   ```bash
-   docker compose up -d
-   # -d = detach (run in background)
-   # To see logs in real-time, run without -d
-   ```
-
-   **Stop and clean** (when done):
-   ```bash
-   docker compose down          # Stops containers (keeps data)
-   docker compose down -v       # Removes data volumes (destructive!)
-   docker compose up --build    # Rebuilds images from scratch
-   ```
-
-   **Verify services**:
-   - PostgreSQL: `localhost:5432`
-   - MinIO Console: `http://localhost:9001`
-   - Adminer DB GUI: `http://localhost:8080`
-
-## ⚡ Get Running (3 Commands)
-
-1. **Install the HTR Core**:
-   ```bash
-   git clone https://github.com/archxai/htr-core
-   cd htr-core
-   pip install -e .
-   ```
-
-2. **Create or modify existing `.env`** with your credentials:
-   ```env
-   DB_HOST=localhost
-   DB_PORT=5432
-   DB_NAME=archxai_db
-   DB_USER=archxai_user
-   DB_PASS=archxai_pass123
-   MINIO_ROOT_USER=archxai_admin
-   MINIO_ROOT_PASSWORD=archxai_secure_password_123
-   MINIO_ENDPOINT=localhost:9000
-   ```
-
-3. **Process your first image**:
-   ```bash
-   # CLI
-   python cli.py ./images/ --lang Finnish --device cuda
-   
-   # OR API
-   python api.py  # Then visit http://localhost:8081/docs
-   ```
-
-## 🛠️ CLI Examples
-
-### Single Image Processing
+#### All services (API + CLI)
 ```bash
-# Basic processing (Finnish, GPU, standard mode)
-python cli.py document.jpg --lang Finnish --device cuda
+# Build and start both htr-api and htr-cli containers
+docker compose up --build -d
 
-# Full example with all options
-python cli.py /path/to/scan.tif \
+# Or use pre-built image (if available)
+docker compose up -d
+```
+
+#### API only (for real-time processing)
+```bash
+docker compose up --build -d htr-api
+```
+
+#### CLI only (for batch processing)
+```bash
+docker compose up --build -d htr-cli
+```
+
+### 4. Access the API (if started above)
+
+- **Swagger UI**: `http://localhost:8081/docs`
+- **Health check**: `http://localhost:8081/health`
+
+## 🛠️ Usage
+
+### API (htr-api)
+
+Process images via the REST API:
+
+```bash
+# Basic request
+curl -X POST 'http://localhost:8081/process?lang=Finnish' \
+  -F 'file=@document.jpg'
+
+# With options
+curl -X POST 'http://localhost:8081/process?lang=Estonian&doc_type=Church_Record&rerun=true' \
+  -F 'file=@document.jpg'
+```
+
+### CLI (htr-cli)
+
+Process images via command line:
+
+```bash
+# Run with custom arguments
+docker compose run --rm htr-cli python cli.py /images \
   --lang Estonian \
-  --mode Detailed \
-  --device cuda \
-  --output-dir ./results \
-  --doc-type Church_Record \
+  --mode Accurate \
+  --doc-type Church_Record
+
+# Force re-process
+docker compose run --rm htr-cli python cli.py /images \
+  --lang Finnish \
   --rerun
+
+# Alternative mode (store results from different models)
+docker compose run --rm htr-cli python cli.py /images \
+  --lang Latvian \
+  --alternative
 ```
 
-### Command Options Explained
+## 📋 Command Options
+
 | Parameter | Description | Example |
-|---------|-------------|---------|
-| `input` | Path to single image or directory | `document.jpg` |
+|-----------|-------------|---------|
 | `--lang` | Language (`Finnish`, `Swedish`, `Estonian`, `Latvian`) | `--lang Estonian` |
-| `--mode` | Processing detail level (`Fast`, `Balanced`, `Detailed`) | `--mode Detailed` |
-| `--device` | Hardware (`cuda` or `cpu`) | `--device cuda` |
-| `--output-dir` | Save results to directory | `--output-dir ./transcriptions` |
-| `--doc-type` | DB document category | `--doc-type Newspaper` |
+| `--mode` | Inference mode (`Fast`, `Balanced`, `Accurate`) | `--mode Accurate` |
+| `--doc-type` | Document category for database | `--doc-type Church_Record` |
 | `--rerun` | Re-process (delete previous data) | `--rerun` |
 | `--alternative` | Store new results (same image) | `--alternative` |
 
-### Batch Processing
+## 📁 Volume Mounts
+
+| Container | Volume | Access | Description |
+|-----------|--------|--------|-------------|
+| `htr-api` | `./testfiles:/app/testfiles` | Read/Write | Images for API processing |
+| `htr-cli` | `./images:/images:ro` | Read-only | Source images for batch processing |
+
+## 🔗 API Endpoints
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `POST` | `/process` | Process an image |
+| `GET` | `/health` | Check service status |
+| `GET` | `/languages` | List available languages |
+
+## 🛑 Stopping
+
 ```bash
-# Process entire directory
-python cli.py ./historical_scans/ --lang Latvian --device cpu
+docker compose down          # Stop containers
+docker compose down -v       # Stop and remove volumes (destructive!) but doesn't affect minio or database
 ```
-
-## 📌 Core Concepts
-
-| Feature | CLI Flag | API Parameter | Description |
-|---------|----------|---------------|-------------|
-| **Skip duplicates** | (default) | (default) | Uses SHA256 hash to skip already processed images |
-| **Force re-run** | `--rerun` | `?rerun=true` | Deletes previous DB/MinIO data |
-| **Multi-model results** | `--alternative` | `?alternative=true` | Stores new results for same image |
-
-## 🔗 Key Endpoints
-- `POST /process` - Process images via API
-- `GET /health` - Check service status
-- `GET /languages` - List available languages
-
-## 🌍 Add New Languages
-Simply add entries to `languages.json`:
-```json
-{
-  "custom_lang": {
-    "repo": "username/model-repo",
-    "description": "Custom model"
-  }
-}
-```
-
-No code changes required!
 
 ## 📖 Full Documentation
+
 - [Detailed Documentation](fullreadme.md) - Comprehensive guide with examples
 - [Adding Languages](addinglanguages.md) - Model requirements and configuration
