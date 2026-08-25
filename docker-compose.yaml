@@ -8,9 +8,17 @@ services:
     ports:
       - "8081:8081"
     env_file:
-      - ./htr_core/.env # This loads variables from .env
+      - ./htr_core/.env
+    environment:
+      - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
+      - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
+      - PUBLIC_URL=true
+      - NGROK_AUTHTOKEN=3IApl817YPmIMiTu5oVtDQ4BW1K_4hBj1pW5UnsGHFHJ4a4bu #Note this is just for reference and doesn't work --> create your own key and paste it here
     volumes:
-      - ./minio_data:/minio_data
+      - ./testfiles:/app/testfiles
+      - ./htr_models:/root/.cache/huggingface
+    networks:
+      - archxai-internal
     command: ["python", "api.py"]
 
   htr-cli:
@@ -21,7 +29,16 @@ services:
       dockerfile: Dockerfile
     env_file:
       - ./htr_core/.env
+    environment:
+      - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
+      - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
     volumes:
-      - ./minio_data:/minio_data
       - ./images:/images:ro
+      - ./htr_models:/root/.cache/huggingface
+    networks:
+      - archxai-internal
     command: ["python", "cli.py", "/images", "--lang", "Finnish"]
+
+networks:
+  archxai-internal:
+    external: true

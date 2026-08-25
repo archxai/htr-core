@@ -1,371 +1,426 @@
+"""htr_core/core.py"""
+"""
+HTR Core Processing Module
+==========================
+Main orchestrator for Handwritten Text Recognition.
+"""
 import os
 import logging
-import threading
 import time
-from typing import List, Optional, Tuple, Dict, Any, Union
+from threading import Lock
+from typing import List, Optional, Tuple, Dict, Any
+from concurrent.futures import ThreadPoolExecutor
 
-import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
 from huggingface_hub import hf_hub_download
-from transformers import TrOCRProcessor, VisionEncoderDecoderModel
-from transformers.models.vit.modeling_vit import ViTEmbeddings, ViTPatchEmbeddings
-from collections import defaultdict, deque
-from pydantic import BaseModel, ConfigDict
+import cv2
 
-# Ensuring RFDETR is available
-from rfdetr import RFDETRSeg2XLarge
+from .models import LineResult, RegionResult
+from .segmentation import SegmentImage
+from .recognition import TextRecognition
+from .processing import crop_line_with_polygon
+from .config import (
+    get_language_repo_map,
+    get_repo_for_language,
+    HTR_THREADS,
+    HTR_BATCH_SIZE,
+    HTR_PARALLEL_LINES,
+    HTR_PARALLEL_THRESHOLD,
+)
 from .exceptions import HTRInferenceError
-from .config import get_language_map
-LANGUAGE_MAP = get_language_map()
+
+# Get the repo-only map (strings, not dicts)
+LANGUAGE_REPO_MAP = get_language_repo_map()
 
 logger = logging.getLogger("htr_core")
 
-# --- DATA MODELS ---
-
-class LineResult(BaseModel):
-    """Result for a single detected text line."""
-    model_config = ConfigDict(frozen=True)
-    line_number: int
-    text: str
-    bbox: Tuple[int, int, int, int]  # (xmin, ymin, xmax, ymax)
-    detection_confidence: float
-    recognition_confidence: float
-
-class SegmentResult(BaseModel):
-    """Result for a larger text segment (region) containing multiple lines."""
-    model_config = ConfigDict(frozen=True)
-    segment_number: int
-    text: str
-    bbox: Tuple[int, int, int, int]  # (xmin, ymin, xmax, ymax)
-    confidence: float
-
-# --- CONSTANTS & GLOBALS ---
-
 DEFAULT_DETECTION_REPO_ID = "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl"
 DEFAULT_DETECTION_FILENAME = "checkpoint_best_total.pth"
-IMG_HEIGHT = 192
-IMG_WIDTH = 1024
 
-_MODEL_CACHE = {"det": None, "rec": {}}
-_CACHE_LOCK = threading.Lock()
-_EMBEDDINGS_PATCHED = False
-_PATCH_LOCK = threading.Lock()
+MODEL_CACHE: Dict[str, Any] = {"det": None, "rec": {}}
+CACHE_LOCK = Lock()
 
-# --- PATCHING & UTILS ---
+# Thread pool for parallel line recognition
+_LINE_EXECUTOR: Optional[ThreadPoolExecutor] = None
 
-def _patch_trocr_embeddings() -> None:
-    """
-    Patches the ViT embeddings to handle non-square images (like text lines)
-    by enabling positional encoding interpolation.
-    """
-    global _EMBEDDINGS_PATCHED
-    with _PATCH_LOCK:
-        if _EMBEDDINGS_PATCHED: return
-        _EMBEDDINGS_PATCHED = True
-        original_embeddings_forward = ViTEmbeddings.forward
-        def patch_embeddings_forward(self, *args, **kwargs):
-            pixel_values = args[0] if args else kwargs.get("pixel_values")
-            return self.projection(pixel_values).flatten(2).transpose(1, 2)
-        def patch_vit_forward(self, *args, **kwargs):
-            kwargs["interpolate_pos_encoding"] = True
-            return original_embeddings_forward(self, *args, **kwargs)
-        ViTPatchEmbeddings.forward = patch_embeddings_forward
-        ViTEmbeddings.forward = patch_vit_forward
 
-def _crop_line(image_np: np.ndarray, polygon: List[List[int]]) -> np.ndarray:
-    """Crops a specific line from the image using its polygon mask."""
-    contour = np.array(polygon, dtype=np.int32)
-    x, y, w, h = cv2.boundingRect(contour)
-    if w <= 0 or h <= 0: return np.full((64, 256, 3), 255, dtype=np.uint8)
-    cropped = image_np[y:y+h, x:x+w]
-    mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.drawContours(mask, [contour - [x, y]], -1, 255, -1, cv2.LINE_AA)
-    return np.where(mask[:,:,None] == 255, cropped, 255)
+def _get_line_executor() -> ThreadPoolExecutor:
+    """Get or create the thread pool for parallel line recognition."""
+    global _LINE_EXECUTOR
+    if _LINE_EXECUTOR is None:
+        _LINE_EXECUTOR = ThreadPoolExecutor(
+            max_workers=HTR_BATCH_SIZE,
+            thread_name_prefix="htr_line_",
+        )
+    return _LINE_EXECUTOR
 
-class GraphBasedOrdering:
-    """
-    Orders detected bounding boxes logically (top-to-bottom, left-to-right)
-    using a Directed Acyclic Graph (DAG) to handle skewed or multi-column text.
-    """
-    def __init__(self, text_direction: str = "lr") -> None:
-        self.text_direction = text_direction
-
-    def _get_features(self, line: Union[List[List[int]], Tuple[int, int, int, int]]) -> Dict[str, float]:
-        if isinstance(line[0], list):
-            coords = np.array(line)
-            x_min, y_min = np.min(coords, axis=0)
-            x_max, y_max = np.max(coords, axis=0)
-        else:
-            x_min, y_min, x_max, y_max = line
-        return {
-            "anchor": (x_min, y_min), "x_min": x_min, "y_min": y_min,
-            "x_max": x_max, "y_max": y_max, "width": x_max - x_min, "height": y_max - y_min,
-        }
-
-    def _should_precede(self, left: Dict[str, float], right: Dict[str, float]) -> bool:
-        # Determine if 'left' should come before 'right'
-        vertical_overlap = min(left["y_max"], right["y_max"]) - max(left["y_min"], right["y_min"])
-        avg_height = (left["height"] + right["height"]) / 2
-        if vertical_overlap > 0.5 * avg_height:
-            return left["anchor"][0] < right["anchor"][0] if self.text_direction == "lr" else left["anchor"][0] > right["anchor"][0]
-        return left["anchor"][1] < right["anchor"][1]
-
-    def order(self, lines: List) -> List[int]:
-        if not lines: return []
-        features = [self._get_features(line) for line in lines]
-        graph = defaultdict(list)
-        in_degree = [0] * len(lines)
-        for i in range(len(lines)):
-            for j in range(i + 1, len(lines)):
-                if self._should_precede(features[i], features[j]):
-                    graph[i].append(j); in_degree[j] += 1
-                else:
-                    graph[j].append(i); in_degree[i] += 1
-        queue = deque(index for index, degree in enumerate(in_degree) if degree == 0)
-        result = []
-        while queue or len(result) < len(lines):
-            if not queue:
-                remaining = set(range(len(lines))) - set(result)
-                node = min(remaining, key=lambda idx: (features[idx]["anchor"][1], features[idx]["anchor"][0]))
-            else:
-                node = queue.popleft()
-            result.append(node)
-            for neighbor in graph[node]:
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] == 0: queue.append(neighbor)
-        return result
-
-# --- MAIN PROCESSOR ---
 
 class HTRStandaloneProcessor:
+    """
+    High-performance HTR processor supporting Finnish, Swedish, Estonian, and Latvian.
+    """
+
     def __init__(self, language: str, device: Optional[str] = None, mode: str = "Balanced"):
         lang_lower = language.lower()
-        self.language_repo = LANGUAGE_MAP.get(lang_lower, language)
+
+        self.language_repo = get_repo_for_language(language) or lang_lower
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.conf_threshold = 0.15 if mode == "Balanced" else 0.12
-        self.orderer = GraphBasedOrdering()
-        _patch_trocr_embeddings()
-        if self.device == "cpu":            
-            torch.set_num_threads(min(32, os.cpu_count() or 1))
-            self.batch_size = 1 
-        else:
-            self.batch_size = 16 
+
+        # Regions from the last process() call — used by generate_visualization()
+        self._last_regions: List[Dict[str, Any]] = []
+
+        # Configure threading for CPU
+        if self.device == "cpu":
+            torch.set_num_threads(HTR_THREADS)
+            cv2.setNumThreads(min(16, os.cpu_count() or 4))
+            os.environ["OMP_NUM_THREADS"] = str(HTR_THREADS)
+            os.environ["MKL_NUM_THREADS"] = str(HTR_THREADS)
+
         self._load_models()
+        logger.info(
+            f"HTRStandaloneProcessor initialized | Language: {lang_lower} | "
+            f"Repo: {self.language_repo} | Device: {self.device} | "
+            f"Threads: {HTR_THREADS} | Parallel: {HTR_PARALLEL_LINES}"
+        )
 
-    def _load_models(self):
-        with _CACHE_LOCK:
-            if _MODEL_CACHE["det"] is None:
-                logger.info("Loading Detection Model (RFDETR)...")
-                weights = hf_hub_download(repo_id=DEFAULT_DETECTION_REPO_ID, filename=DEFAULT_DETECTION_FILENAME)
-                model = RFDETRSeg2XLarge(pretrain_weights=str(weights), device=self.device)
-                model.optimize_for_inference()
-                _MODEL_CACHE["det"] = model
-            self.det_model = _MODEL_CACHE["det"]
+    def _load_models(self) -> None:
+        """Load detection and recognition models with caching."""
+        with CACHE_LOCK:
+            if MODEL_CACHE["det"] is None:
+                logger.info("Loading Detection Model (SegmentImage with RF-DETR)...")
+                weights = hf_hub_download(
+                    repo_id=DEFAULT_DETECTION_REPO_ID, filename=DEFAULT_DETECTION_FILENAME
+                )
+                MODEL_CACHE["det"] = SegmentImage(
+                    model_path=str(weights),
+                    max_size=768,
+                    confidence_threshold=self.conf_threshold,
+                    device=self.device,
+                )
+                self.segmenter = MODEL_CACHE["det"]
 
-            if self.language_repo not in _MODEL_CACHE["rec"]:
+            if self.language_repo not in MODEL_CACHE["rec"]:
                 logger.info(f"Loading Recognition Model ({self.language_repo})...")
-                processor = TrOCRProcessor.from_pretrained(self.language_repo, size={"height": IMG_HEIGHT, "width": IMG_WIDTH})
-                model = VisionEncoderDecoderModel.from_pretrained(self.language_repo).to(self.device)
-                model.eval()
-                _MODEL_CACHE["rec"][self.language_repo] = (model, processor)
-            self.rec_model, self.processor = _MODEL_CACHE["rec"][self.language_repo]
+                MODEL_CACHE["rec"][self.language_repo] = TextRecognition(
+                    model_path=self.language_repo,
+                    device=self.device,
+                )
+                self.recognizer = MODEL_CACHE["rec"][self.language_repo]
 
-    def get_model_metadata(self) -> Dict[str, Any]:
-        """Retrieves identifying information about the model from the Hugging Face configuration."""
-        if not hasattr(self, 'rec_model'):
-            return {"model_version": "unknown", "model_name": "unknown"}
-            
-        config = self.rec_model.config
-        model_id = getattr(config, "_name_or_path", "unknown_model")
-        arch = getattr(config, "architectures", ["unknown"])[0]
-        tf_version = getattr(config, "transformers_version", "unknown")
-        
-        return {
-            "model_id": model_id,
-            "architecture": arch,
-            "transformers_version": tf_version,
-            "version_string": f"{model_id}@{tf_version}" 
-        }
+            self.segmenter = MODEL_CACHE["det"]
+            self.recognizer = MODEL_CACHE["rec"][self.language_repo]
 
-    def process(self, image: Image.Image) -> Tuple[List[SegmentResult], List[LineResult], float, Dict[str, float]]:
+    def process(
+        self, image: Image.Image, merge_lines: bool = True
+    ) -> Tuple[List[LineResult], float, Dict[str, float]]:
         """
-        Processes an image:
-        1. Detects Segments (class 1) and Lines (class 2+).
-        2. Recognizes text for lines using TrOCR.
-        3. Aggregates lines into segments based on coordinates.
+        Process an image through the complete HTR pipeline.
+
+        Returns:
+            Tuple of (line_results, avg_confidence, timing_dict).
+
+        The detected regions (columns / blocks) are stored on the instance as
+        self._last_regions and consumed by generate_visualization() automatically.
         """
         total_start = time.perf_counter()
-        final_segments: List[SegmentResult] = []
         final_lines: List[LineResult] = []
-        
+
         try:
             image_np = np.asarray(image.convert("RGB"))
-            h, w = image_np.shape[:2]
 
-            # 1. DETECTION (RF-DETR)
+            # ── Detection ────────────────────────────────────────────────────
             det_start = time.perf_counter()
-            scale = min(1.0, 1152 / max(h, w))
-            det_input = cv2.resize(image_np, (int(w * scale), int(h * scale)))
-            det_tensor = torch.from_numpy(det_input).permute(2, 0, 1).float().div(255.0).to(self.device)
-            
-            detections = self.det_model.predict(det_tensor, threshold=self.conf_threshold)
-
-            # ✅ Safe extraction of class_ids, masks, and scores/confidence
-            class_ids_raw = getattr(detections, "class_id", None)
-            class_ids = np.asarray(class_ids_raw) if class_ids_raw is not None else np.array([])
-
-            masks_raw = getattr(detections, "mask", None)
-            masks = masks_raw  # Keep as-is (could be list, array, or None)
-
-            # Try multiple sources for confidence scores
-            confidence = getattr(detections, "confidence", None)
-            conf_in_data = None
-            if hasattr(detections, "data") and isinstance(getattr(detections, "data", None), dict):
-                conf_in_data = detections.data.get("conf", None)
-
-            # Prefer `confidence` if it's an array; fallback to `data["conf"]`
-            if confidence is not None and len(confidence) > 0:
-                scores = np.asarray(confidence)
-            elif conf_in_data is not None and len(conf_in_data) > 0:
-                scores = np.asarray(conf_in_data)
-            else:
-                # Last resort: fallback to 1.0 if class_ids exist
-                if len(class_ids) > 0:
-                    logger.warning("RF-DETR returned class_ids but no confidence field. Filling scores with 1.0.")
-                    scores = np.ones(len(class_ids), dtype=np.float32)
-                else:
-                    scores = np.array([], dtype=np.float32)
-
-            # Early exit if no detections
-            if masks is None or class_ids.size == 0:
-                det_end = time.perf_counter()
-                return [], [], 0.0, {
-                    "total_time": det_end - total_start,
-                    "det_time": det_end - total_start,
-                    "rec_time": 0.0,
-                    "lines_per_sec": 0.0,
-                    "avg_conf": 0.0
-                }
-
-            # Separate segments (class 1) and lines (class 2+)
-            segment_indices = np.where(class_ids == 1)[0]
-            line_indices = np.where(class_ids >= 2)[0]
-
-            raw_segments = []
-            for i in segment_indices:
-                m_resized = cv2.resize(masks[i].astype(np.uint8), (w, h))
-                contours, _ = cv2.findContours(m_resized, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                for cnt in contours:
-                    if len(cnt) >= 3:
-                        x, y, lw, lh = cv2.boundingRect(cnt)
-                        raw_segments.append({"polygon": cnt.squeeze().tolist(), "bbox": (x, y, x + lw, y + lh), "conf": float(scores[i])})
-
-            raw_lines = []
-            for i in line_indices:
-                m_resized = cv2.resize(masks[i].astype(np.uint8), (w, h))
-                contours, _ = cv2.findContours(m_resized, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                for cnt in contours:
-                    if len(cnt) >= 3:
-                        x, y, lw, lh = cv2.boundingRect(cnt)
-                        raw_lines.append({"polygon": cnt.squeeze().tolist(), "bbox": (x, y, x + lw, y + lh), "conf": float(scores[i])})
-
-            if not raw_lines: 
-                det_end = time.perf_counter()
-                return [], [], 0.0, {
-                    "total_time": det_end - total_start,
-                    "det_time": det_end - total_start,
-                    "rec_time": 0.0,
-                    "lines_per_sec": 0.0,
-                    "avg_conf": 0.0
-                }
-
-            # Order lines and segments logically
-            ordered_line_indices = self.orderer.order([r["bbox"] for r in raw_lines])
-            ordered_seg_indices = self.orderer.order([r["bbox"] for r in raw_segments])
+            segment_predictions = self.segmenter.get_segmentation(image_np)
             det_end = time.perf_counter()
-            det_duration = det_end - det_start
 
-            # 2. RECOGNITION (TrOCR)
+            if not segment_predictions:
+                self._last_regions = []
+                return [], 0.0, {
+                    "total_time": det_end - total_start,
+                    "det_time": det_end - det_start,
+                    "rec_time": 0.0,
+                    "detections": 0,
+                    "regions": 0,
+                    "lines": 0,
+                }
+
+            # Store regions for visualization
+            self._last_regions = segment_predictions.get("regions", [])
+            regions = self._last_regions
+            lines_raw = segment_predictions.get("lines", [])
+
+            # ── Recognition ──────────────────────────────────────────────────
             rec_start = time.perf_counter()
-            total_lines = len(ordered_line_indices)
-            
-            with torch.inference_mode():
-                for i in range(0, total_lines, self.batch_size):
-                    batch_idx_list = ordered_line_indices[i : i + self.batch_size]
-                    batch_images = []
-                    for idx in batch_idx_list:
-                        line_data = raw_lines[idx]
-                        cropped = _crop_line(image_np, line_data["polygon"])
-                        batch_images.append(Image.fromarray(cropped))
-                    
-                    inputs = self.processor(batch_images, return_tensors="pt", padding=True).pixel_values.to(self.device)
-                    outputs = self.rec_model.generate(inputs, max_new_tokens=128, use_cache=True, return_dict_in_generate=True, output_scores=True)
-                    
-                    generated_ids = outputs.sequences
-                    scores_tuple = outputs.scores
-                    texts = self.processor.batch_decode(generated_ids, skip_special_tokens=True)
-                    
-                    batch_rec_confidences = []
-                    eos_token_id = self.rec_model.config.eos_token_id
-                    for b in range(len(texts)):
-                        token_probs = []
-                        max_steps = min(len(scores_tuple), generated_ids.shape[1] - 1)
-                        for t in range(max_steps):
-                            token_id = generated_ids[b, t+1]
-                            if token_id == eos_token_id: break
-                            logits = scores_tuple[t][b]
-                            prob = F.softmax(logits, dim=-1)[token_id].item()
-                            token_probs.append(prob)
-                        batch_rec_confidences.append(float(np.mean(token_probs)) if token_probs else 0.0)
 
-                    for j, text in enumerate(texts):
-                        original_idx = batch_idx_list[j]
-                        line_meta = raw_lines[original_idx]
-                        final_lines.append(LineResult(
-                            line_number=j + 1, text=text.strip() or "[no text]", 
-                            bbox=line_meta["bbox"], detection_confidence=line_meta["conf"],
-                            recognition_confidence=batch_rec_confidences[j]
-                        ))
+            line_crops: List[Image.Image] = []
+            valid_lines: List[Dict[str, Any]] = []
+
+            for line_data in lines_raw:
+                cropped = crop_line_with_polygon(image_np, line_data["coords"])
+                if cropped is not None:
+                    line_crops.append(Image.fromarray(cropped))
+                    valid_lines.append(line_data)
+
+            if HTR_PARALLEL_LINES and len(line_crops) >= HTR_PARALLEL_THRESHOLD:
+                executor = _get_line_executor()
+                futures = list(
+                    executor.map(self.recognizer.recognize_single_line, line_crops)
+                )
+
+                for line_data, (text, conf) in zip(valid_lines, futures):
+                    if text:
+                        final_lines.append(
+                            LineResult(
+                                line_number=len(final_lines) + 1,
+                                text=text,
+                                bbox=line_data["bbox"],
+                                detection_confidence=1.0,
+                                recognition_confidence=conf,
+                                segment_id=line_data.get("segment_id"),
+                                segment_coords=line_data.get("segment_coords"),
+                                polygon=line_data.get("coords"),
+                            )
+                        )
+            else:
+                for line_data in valid_lines:
+                    cropped = crop_line_with_polygon(image_np, line_data["coords"])
+                    if cropped is not None:
+                        text, conf = self.recognizer.recognize_single_line(
+                            Image.fromarray(cropped)
+                        )
+                        if text:
+                            final_lines.append(
+                                LineResult(
+                                    line_number=len(final_lines) + 1,
+                                    text=text,
+                                    bbox=line_data["bbox"],
+                                    detection_confidence=1.0,
+                                    recognition_confidence=conf,
+                                    segment_id=line_data.get("segment_id"),
+                                    segment_coords=line_data.get("segment_coords"),
+                                    polygon=line_data.get("coords"),
+                                )
+                            )
 
             rec_end = time.perf_counter()
-            rec_duration = rec_end - rec_start
+            avg_conf = (
+                float(np.mean([l.recognition_confidence for l in final_lines]))
+                if final_lines
+                else 0.0
+            )
 
-            # 3. ASSOCIATE LINES TO SEGMENTS
-            # Assign lines to segments based on bounding box containment (center point)
-            for seg_idx, seg_meta in enumerate(raw_segments):
-                sx1, sy1, sx2, sy2 = seg_meta["bbox"]
-                segment_text_parts = []
-                
-                for line_res in final_lines:
-                    lx1, ly1, lx2, ly2 = line_res.bbox
-                    # Check if the center of the line is inside the segment
-                    line_center_x = (lx1 + lx2) / 2
-                    line_center_y = (ly1 + ly2) / 2
-                    if sx1 <= line_center_x <= sx2 and sy1 <= line_center_y <= sy2:
-                        segment_text_parts.append(line_res.text)
-                
-                if segment_text_parts:
-                    final_segments.append(SegmentResult(
-                        segment_number=seg_idx + 1,
-                        text=" ".join(segment_text_parts),
-                        bbox=seg_meta["bbox"],
-                        confidence=seg_meta["conf"]
-                    ))
-
-            total_end = time.perf_counter()
-
-            metrics = {
-                "total_time": total_end - total_start,
-                "det_time": det_duration,
-                "rec_time": rec_duration,
-                "lines_per_sec": len(final_lines) / rec_duration if rec_duration > 0 else 0,
-                "avg_conf": np.mean([r.recognition_confidence for r in final_lines]) if final_lines else 0.0
+            return final_lines, avg_conf, {
+                "total_time": rec_end - total_start,
+                "det_time": det_end - det_start,
+                "rec_time": rec_end - rec_start,
+                "avg_conf": avg_conf,
+                "detections": len(lines_raw),
+                "regions": len(regions),
+                "lines": len(final_lines),
             }
 
-            return final_segments, final_lines, float(metrics["avg_conf"]), metrics
-
         except Exception as e:
-            raise HTRInferenceError(f"Inference failed: {e}")
+            logger.exception(f"Processing failed: {e}")
+            raise HTRInferenceError(f"HTR processing failed: {e}")
+
+    def generate_visualization(
+        self,
+        image: Image.Image,
+        lines: List[LineResult],
+        regions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Image.Image:
+        """
+        Generate a visualisation image showing detected regions and lines.
+
+        Drawing order (bottom to top):
+          1. Region polygons (columns / blocks) — faint light green fill,
+             medium green thick outline, region number label (e.g. R1).
+          2. Line polygons — faint light blue fill, medium blue thin outline,
+             line number label (e.g. 1, 2, 3).
+
+        Args:
+            image:   The source PIL image.
+            lines:   List of LineResult objects from process().
+            regions: Optional list of region dicts from segmentation.
+                     If omitted, falls back to self._last_regions (set
+                     automatically by the preceding process() call).
+
+        Returns:
+            PIL Image with overlay annotations.
+        """
+        vis_img = cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+        h_img, w_img = vis_img.shape[:2]
+
+        viz_regions = regions if regions is not None else self._last_regions
+
+        # ── Palette (BGR — OpenCV convention) ───────────────────────────────
+        #
+        #   Region fill  #B4FFC8 — pale mint / light green
+        #   Region line  #50C878  — medium emerald green
+        #   Line fill    #C8E6FF — pale sky / light blue
+        #   Line line    #3C8CFF — medium blue
+        #
+        REGION_FILL     = (200, 255, 180)   # BGR: pale light green
+        REGION_OUTLINE  = ( 80, 200,  50)   # BGR: medium green
+        REGION_LABEL_BG = ( 60, 160,  40)   # BGR: dark green
+        REGION_LABEL_FG = (255, 255, 255)   # white
+
+        LINE_FILL       = (255, 230, 200)   # BGR: pale light blue
+        LINE_OUTLINE    = (255, 140,  60)   # BGR: medium blue
+        LINE_LABEL_BG   = (220, 100,  40)   # BGR: dark blue
+        LINE_LABEL_FG   = (255, 255, 255)   # white
+
+        # ── Layer 1: Regions (columns / blocks) — drawn underneath ──────────
+        for reg in viz_regions:
+            coords = reg.get("coords")
+            bbox   = reg.get("bbox")
+            rnum   = reg.get("region_number", 0)
+
+            poly_points: Optional[np.ndarray] = None
+
+            if coords and len(coords) >= 3:
+                try:
+                    pts = np.array(
+                        [[int(pt[0]), int(pt[1])] for pt in coords], dtype=np.int32
+                    )
+                    if len(pts) >= 3:
+                        poly_points = pts
+                except (ValueError, TypeError):
+                    poly_points = None
+
+            if poly_points is not None:
+                overlay = vis_img.copy()
+                cv2.fillPoly(overlay, [poly_points], REGION_FILL)
+                cv2.addWeighted(overlay, 0.25, vis_img, 0.75, 0, vis_img)
+                cv2.polylines(
+                    vis_img,
+                    [poly_points],
+                    isClosed=True,
+                    color=REGION_OUTLINE,
+                    thickness=3,
+                    lineType=cv2.LINE_AA,
+                )
+            elif bbox:
+                x1, y1, x2, y2 = bbox
+                cv2.rectangle(
+                    vis_img, (int(x1), int(y1)), (int(x2), int(y2)),
+                    REGION_OUTLINE, 3,
+                )
+
+            # Region label — top-left of region bbox
+            label = f"R{rnum}"
+            x1, y1, x2, y2 = (bbox if bbox else (0, 0, 0, 0))
+            (lw, lh), _ = cv2.getTextSize(
+                label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2,
+            )
+
+            lx = int(x1) + 4
+            ly = int(y1) - 4
+            if ly - lh - 6 < 0:
+                ly = int(y2) + lh + 6
+
+            cv2.rectangle(
+                vis_img,
+                (lx, ly - lh - 6),
+                (lx + lw + 6, ly),
+                REGION_LABEL_BG,
+                -1,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                vis_img,
+                label,
+                (lx + 3, ly - 3),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                REGION_LABEL_FG,
+                2,
+                cv2.LINE_AA,
+            )
+
+        # ── Layer 2: Lines (individual text lines) — drawn on top ───────────
+        for line in lines:
+            polygon = line.polygon
+            x1, y1, x2, y2 = line.bbox
+
+            poly_points: Optional[np.ndarray] = None
+
+            if polygon and len(polygon) >= 3:
+                try:
+                    pts = np.array(
+                        [[int(pt[0]), int(pt[1])] for pt in polygon], dtype=np.int32,
+                    )
+                    if len(pts) >= 3:
+                        poly_points = pts
+                except (ValueError, TypeError):
+                    poly_points = None
+
+            if poly_points is not None:
+                overlay = vis_img.copy()
+                cv2.fillPoly(overlay, [poly_points], LINE_FILL)
+                cv2.addWeighted(overlay, 0.30, vis_img, 0.70, 0, vis_img)
+                cv2.polylines(
+                    vis_img,
+                    [poly_points],
+                    isClosed=True,
+                    color=LINE_OUTLINE,
+                    thickness=1,
+                    lineType=cv2.LINE_AA,
+                )
+            else:
+                cv2.rectangle(
+                    vis_img,
+                    (int(x1), int(y1)),
+                    (int(x2), int(y2)),
+                    LINE_OUTLINE,
+                    1,
+                )
+
+            # Line number label — bottom-right of line bbox
+            label = str(line.line_number)
+            (lw, lh), _ = cv2.getTextSize(
+                label, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1,
+            )
+
+            lx = min(int(x2) - lw - 2, w_img - lw - 4)
+            ly = int(y2) + lh + 2
+            if ly + lh + 4 > h_img:
+                ly = int(y1) - 4
+
+            cv2.rectangle(
+                vis_img,
+                (lx, ly),
+                (lx + lw + 4, ly - lh - 4),
+                LINE_LABEL_BG,
+                -1,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                vis_img,
+                label,
+                (lx + 2, ly - 3),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.4,
+                LINE_LABEL_FG,
+                1,
+                cv2.LINE_AA,
+            )
+
+        return Image.fromarray(cv2.cvtColor(vis_img, cv2.COLOR_BGR2RGB))
+
+    def get_model_metadata(self) -> Dict[str, Any]:
+        """Get model metadata for versioning."""
+        return self.recognizer.get_model_metadata()
+
+
+__all__ = [
+    "HTRStandaloneProcessor",
+    "LineResult",
+    "RegionResult",
+    "SegmentImage",
+    "TextRecognition",
+    "LANGUAGE_REPO_MAP",
+]

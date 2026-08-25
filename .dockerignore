@@ -1,0 +1,28 @@
+# ── .dockerignore ────────────────────────────────────────────────────────────
+
+# Version control
+.git
+.git/*
+.gitignore
+
+# Python
+__pycache__
+*.py[cod]
+*.egg-info
+.eggs
+
+# Test / development data — not needed at runtime
+testfiles/
+images/
+.htr_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env
+
+# IDE
+.vscode/
+.idea/
+*.swp

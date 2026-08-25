@@ -1,69 +1,37 @@
-[build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "htr-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "High-performance Core engine for Handwritten Text Recognition using RF-DETR and TrOCR, with integrated API and Database support"
 readme = "readme.md"
 requires-python = ">=3.10"
-
 dependencies = [
-    # --- AI & Machine Learning ---
-    "torch",
-    "torchvision",
-    "transformers>=4.36.0",           # Pinned to ensure compatibility with Tokenizers backend
-    "accelerate",
-    "optimum",                # Enables BetterTransformer optimization
-    "rfdetr",                 # Custom detection model
-    "huggingface-hub",
-    
-    # --- Tokenizer backend (REQUIRED for TrOCR models) ---
-    "tokenizers>=0.14.0",     # Pinned to match transformers 4.36+ (fixes TokenizersBackend error)
-    
-    # --- Minio storage ---
-    "minio",
+    # --- Core ML ---
+    "torch>=2.0.0",
+    "torchvision>=0.15.0",
+    "transformers>=5.0.0",
+    "rfdetr>=0.1.0",
+    "onnxruntime-gpu>=1.15.0",  # Added for ONNX support
 
     # --- Image Processing ---
-    "numpy",
-    "Pillow",
-    "opencv-python-headless", # Optimal for Docker/Server environments (no GUI dependencies)
-    
-    # --- Data Validation & Management ---
-    "pydantic>=2.0",          # Strict type validation for LineResult and API models
-    "python-dotenv",          # Environment variable management for DB secrets
-    
-    # --- Database ---
-    "asyncpg",                # Asynchronous PostgreSQL driver
-    
-    # --- Web API & Server ---
-    "fastapi",                # Web framework for the API layer
-    "uvicorn",                # ASGI server to run the API
-    "python-multipart",       # REQUIRED: To handle file uploads in FastAPI (UploadFile)
+    "Pillow>=10.0.0",
+    "opencv-python-headless>=4.10.0",
+    "shapely>=2.0.0",  # Added for polygon validation
+
+    # --- Storage & Database ---
+    "asyncpg>=0.28.0",
+    "minio>=7.0.0",
+    "python-dotenv>=1.0.0",
+
+    # --- HTTP Client ---
+    "fastapi",
+    "python-multipart",
+    "uvicorn",
+    "httpx>=0.24.0",
+    "huggingface-hub>=0.16.0",
+
+    # --- Utilities ---
+    "pydantic>=2.0.0",
+
+    # --- Public URL Tunneling (dev/demo) ---
+    "pyngrok>=7.0.0",
 ]
-
-[project.optional-dependencies]
-# Development tools for testing, linting, and type checking
-dev = [
-    "pytest",
-    "pytest-asyncio",        # Required for testing async code
-    "black",
-    "isort",
-    "mypy",                  # Static type checking
-    "httpx",                 # For testing FastAPI endpoints
-]
-
-[project.urls]
-Homepage = "https://github.com/archxai/htr-core"
-
-[tool.setuptools.packages.find]
-# Ensures that only the htr_core package is installed, preventing top-level pollution
-include = ["htr_core*"]
-
-[tool.black]
-line-length = 88
-target-version = ['py310']
-
-[tool.isort]
-profile = "black"
