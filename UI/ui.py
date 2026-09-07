@@ -1,16 +1,96 @@
 from pathlib import Path
 import base64
+import json
 import gradio as gr
 import requests
 
 
 BASE_DIR = Path(__file__).resolve().parent
 CSS_PATH = BASE_DIR / "styles.css"
+THEME_CONFIG_PATH = BASE_DIR / "theme_config.json"
+LOGO_PATH = BASE_DIR / "logo.png"
 
 API_BASE_URL = "http://localhost:8081"
 PROCESS_URL = f"{API_BASE_URL}/process"
 LANGUAGES_URL = f"{API_BASE_URL}/languages"
-LOGO_PATH = BASE_DIR / "logo.png"
+
+
+def load_theme_config():
+    """Load theme configuration from JSON file."""
+    try:
+        with open(THEME_CONFIG_PATH, "r") as f:
+            return json.load(f)
+    except Exception as e:
+        print(f"Could not load theme config: {e}")
+        return {
+            "background": {
+                "primary": "#0b1120",
+                "secondary": "#111827",
+                "input": "#020617"
+            },
+            "text": {
+                "primary": "#e5e7eb",
+                "secondary": "#94a3b8",
+                "placeholder": "#64748b",
+                "header": "#f8fafc"
+            },
+            "borders": {
+                "default": "#1e3a5f",
+                "input_default": "#334155",
+                "input_focus": "#38bdf8"
+            },
+            "confidence": {
+                "green": {"threshold_min": 95, "hex": "#22c55e"},
+                "yellow": {"threshold_min": 80, "hex": "#eab308"},
+                "orange": {"threshold_min": 60, "hex": "#f97316"},
+                "red": {"threshold_min": 0, "hex": "#ef4444"}
+            },
+            "accent": {
+                "primary": "#2563eb",
+                "hover": "#1d4ed8",
+                "glow": "#38bdf8"
+            }
+        }
+
+
+def get_css_with_theme():
+    """Load styles.css and inject CSS variables from theme config."""
+    theme = load_theme_config()
+    
+    bg = theme.get("background", {})
+    txt = theme.get("text", {})
+    brd = theme.get("borders", {})
+    acc = theme.get("accent", {})
+    
+    css_vars = f""":root {{
+    --bg-primary: {bg.get("primary", "#0b1120")};
+    --bg-secondary: {bg.get("secondary", "#111827")};
+    --bg-input: {bg.get("input", "#020617")};
+    --text-primary: {txt.get("primary", "#e5e7eb")};
+    --text-secondary: {txt.get("secondary", "#94a3b8")};
+    --text-placeholder: {txt.get("placeholder", "#64748b")};
+    --text-header: {txt.get("header", "#f8fafc")};
+    --border-default: {brd.get("default", "#1e3a5f")};
+    --border-input: {brd.get("input_default", "#334155")};
+    --border-focus: {brd.get("input_focus", "#38bdf8")};
+    --accent-primary: {acc.get("primary", "#2563eb")};
+    --accent-hover: {acc.get("hover", "#1d4ed8")};
+    --accent-glow: {acc.get("glow", "#38bdf8")};
+}}
+
+"""
+
+    try:
+        with open(CSS_PATH, "r") as f:
+            base_css = f.read()
+    except Exception as e:
+        print(f"Could not load styles.css: {e}")
+        base_css = ""
+
+    # Remove the :root block from styles.css since we're injecting it
+    base_css = base_css.replace(base_css[:base_css.find("/* Whole page")], "")
+
+    return css_vars + base_css
 
 
 def image_to_base64(path):
@@ -19,13 +99,20 @@ def image_to_base64(path):
 
     return encoded
 
+
 def get_languages():
     try:
         response = requests.get(LANGUAGES_URL, timeout=10)
         response.raise_for_status()
 
         data = response.json()
-        languages = data.get("available_languages", [])
+        
+        if isinstance(data, dict) and "available_languages" in data:
+            languages = data.get("available_languages", [])
+        elif isinstance(data, list):
+            languages = data
+        else:
+            languages = []
 
         if not languages:
             return ["estonian", "finnish", "latvian", "swedish"]
@@ -37,24 +124,29 @@ def get_languages():
         return ["estonian", "finnish", "latvian", "swedish"]
 
 
-def format_percentage(value):
-    if isinstance(value, (int, float)):
-        return f"{value:.2%}"
-
-    return "Not available"
+def get_confidence_color(value):
+    """Returns HTML span with appropriate color based on confidence percentage."""
+    if not isinstance(value, (int, float)):
+        return f'<span style="color: #94a3b8;">Not available</span>'
+    
+    percentage = value * 100
+    colors = load_theme_config().get("confidence", {})
+    
+    if percentage >= colors.get("green", {}).get("threshold_min", 95):
+        color = colors.get("green", {}).get("hex", "#22c55e")
+    elif percentage >= colors.get("yellow", {}).get("threshold_min", 80):
+        color = colors.get("yellow", {}).get("hex", "#eab308")
+    elif percentage >= colors.get("orange", {}).get("threshold_min", 60):
+        color = colors.get("orange", {}).get("hex", "#f97316")
+    else:
+        color = colors.get("red", {}).get("hex", "#ef4444")
+    
+    return f'<span style="color: {color}; font-weight: bold;">{percentage:.2f}%</span>'
 
 
 def format_seconds(value):
     if isinstance(value, (int, float)):
         return f"{value:.2f} seconds"
-
-    return "Not available"
-
-
-def format_number(value):
-    if isinstance(value, (int, float)):
-        return f"{value:.2f}"
-
     return "Not available"
 
 
@@ -91,14 +183,13 @@ def process_image(image_path, language, doc_type, rerun, alternative):
 
         confidence = data.get("confidence")
         metrics = data.get("metrics", {})
-        total_time = metrics.get("total_time")
         model_version = data.get("model_version", "Not available")
 
         summary = (
-            f"Status: {data.get('status', 'unknown')}\n"
-            f"Confidence: {format_percentage(confidence)}\n"
-            f"Processing time: {format_seconds(total_time)}\n"
-            f"Model version: {model_version}"
+            f"**Status:** {data.get('status', 'unknown')}\n\n"
+            f"**Confidence:** {get_confidence_color(confidence)}\n\n"
+            f"**Processing time:** {format_seconds(metrics.get('total_time_sec'))}\n\n"
+            f"**Model version:** {model_version}"
         )
 
         return (
@@ -112,7 +203,7 @@ def process_image(image_path, language, doc_type, rerun, alternative):
     except requests.exceptions.RequestException as error:
         return (
             "",
-            f"API request failed:\n{error}",
+            f"**Error:** API request failed\n{error}",
             "",
             "",
             {},
@@ -121,7 +212,7 @@ def process_image(image_path, language, doc_type, rerun, alternative):
     except Exception as error:
         return (
             "",
-            f"Something went wrong:\n{error}",
+            f"**Error:** Something went wrong\n{error}",
             "",
             "",
             {},
@@ -139,13 +230,13 @@ def format_lines(data):
     for index, line in enumerate(lines, start=1):
         line_number = line.get("line_number", index)
         text = line.get("text", "")
-        detection_confidence = line.get("detection_confidence")
-        recognition_confidence = line.get("recognition_confidence")
+        detection_confidence = line.get("detection_confidence", 1.0)
+        recognition_confidence = line.get("recognition_confidence", 0.0)
 
         formatted_lines.append(
-            f"Line {line_number}: {text}\n"
-            f"Detection confidence: {format_percentage(detection_confidence)}, "
-            f"Recognition confidence: {format_percentage(recognition_confidence)}"
+            f"**Line {line_number}:** {text}\n"
+            f"&nbsp;&nbsp;&nbsp;&nbsp;Detection: {get_confidence_color(detection_confidence)} | "
+            f"Recognition: {get_confidence_color(recognition_confidence)}"
         )
 
     return "\n\n".join(formatted_lines)
@@ -157,18 +248,20 @@ def format_metrics(data):
     if not metrics:
         return "No metrics found."
 
-    total_time = metrics.get("total_time")
-    det_time = metrics.get("det_time")
-    rec_time = metrics.get("rec_time")
-    lines_per_sec = metrics.get("lines_per_sec")
-    avg_conf = metrics.get("avg_conf")
+    total_time = metrics.get("total_time_sec")
+    det_time = metrics.get("detection_time_sec")
+    rec_time = metrics.get("recognition_time_sec")
+    regions_detected = metrics.get("regions_detected", 0)
+    lines_detected = metrics.get("lines_detected", 0)
+    lines_with_text = metrics.get("lines_with_text", 0)
 
     return (
-        f"Total time: {format_seconds(total_time)}\n"
-        f"Detection time: {format_seconds(det_time)}\n"
-        f"Recognition time: {format_seconds(rec_time)}\n"
-        f"Lines per second: {format_number(lines_per_sec)}\n"
-        f"Average confidence: {format_percentage(avg_conf)}"
+        f"**Total time:** {format_seconds(total_time)}\n\n"
+        f"**Detection time:** {format_seconds(det_time)}\n\n"
+        f"**Recognition time:** {format_seconds(rec_time)}\n\n"
+        f"**Regions detected:** {regions_detected}\n\n"
+        f"**Lines detected:** {lines_detected}\n\n"
+        f"**Lines with text:** {lines_with_text}"
     )
 
 
@@ -178,7 +271,6 @@ default_language = "finnish" if "finnish" in available_languages else available_
 
 with gr.Blocks(title="Handwritten Text Recognition") as demo:
     logo_base64 = image_to_base64(LOGO_PATH)
-
 
     gr.HTML(
         f"""
@@ -242,22 +334,18 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                 elem_classes=["primary-output"],
             )
 
-            summary_output = gr.Textbox(
+            summary_output = gr.Markdown(
                 label="Summary",
-                lines=5,
-                elem_classes=["summary-output"],
             )
 
     with gr.Accordion("Line-level results", open=False):
-        lines_output = gr.Textbox(
+        lines_output = gr.Markdown(
             label="Lines",
-            lines=15,
         )
 
     with gr.Accordion("Metrics", open=False):
-        metrics_output = gr.Textbox(
+        metrics_output = gr.Markdown(
             label="Processing metrics",
-            lines=6,
         )
 
     with gr.Accordion("Raw API response", open=False):
@@ -286,6 +374,6 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
 
 demo.launch(
     theme=gr.themes.Ocean(),
-    css_paths=[CSS_PATH],
+    css=get_css_with_theme(),
     server_name="0.0.0.0",
 )

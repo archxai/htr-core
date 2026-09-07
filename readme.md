@@ -46,9 +46,9 @@ MINIO_ENDPOINT=minio:9000
 
 ### 3. Start Services
 
-#### All services (API + CLI)
+#### All services (API + UI + CLI)
 ```bash
-# Build and start both htr-api and htr-cli containers
+# Build and start htr-api, htr-ui, and htr-cli containers
 docker compose up --build -d
 
 # Or use pre-built image (if available)
@@ -60,15 +60,23 @@ docker compose up -d
 docker compose up --build -d htr-api
 ```
 
+#### UI only (Gradio web interface)
+```bash
+docker compose up --build -d htr-ui
+```
+
 #### CLI only (for batch processing)
 ```bash
 docker compose up --build -d htr-cli
 ```
 
-### 4. Access the API (if started above)
+### 4. Access Services (if started above)
 
-- **Swagger UI**: `http://localhost:8081/docs`
-- **Health check**: `http://localhost:8081/health`
+| Service | URL | Description |
+|---------|-----|-------------|
+| **Swagger** | `http://localhost:8081/docs` | Swagger UI |
+| **UI** | `http://localhost:7860` | Gradio web interface |
+| **Health** | `http://localhost:8081/health` | Health check |
 
 ## 🛠️ Usage
 
@@ -85,6 +93,10 @@ curl -X POST 'http://localhost:8081/process?lang=Finnish' \
 curl -X POST 'http://localhost:8081/process?lang=Estonian&doc_type=Church_Record&rerun=true' \
   -F 'file=@document.jpg'
 ```
+
+### UI (htr-ui)
+
+Open `http://localhost:7860` in a browser. Upload an image, select language, and view recognized text with confidence scores.
 
 ### CLI (htr-cli)
 
@@ -123,6 +135,7 @@ docker compose run --rm htr-cli python cli.py /images \
 | Container | Volume | Access | Description |
 |-----------|--------|--------|-------------|
 | `htr-api` | `./testfiles:/app/testfiles` | Read/Write | Images for API processing |
+| `htr-ui` | `./UI:/app/UI` | Read/Write | UI files |
 | `htr-cli` | `./images:/images:ro` | Read-only | Source images for batch processing |
 
 ## 🔗 API Endpoints

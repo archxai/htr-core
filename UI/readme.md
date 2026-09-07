@@ -8,6 +8,8 @@ This folder contains a Gradio-based user interface for the handwritten text reco
 UI/
 ├── ui.py
 ├── styles.css
+├── theme_config.json
+├── requirements.txt
 ├── README.md
 └── logo.png
 ```
@@ -72,7 +74,71 @@ requests
 
 A virtual environment is recommended.
 
-## Setup
+## Configuration
+
+The API base URL is defined in `ui.py`:
+
+```python
+API_BASE_URL = "http://localhost:8081"
+```
+
+If the backend API runs on a different host or port, update this value.
+
+```python
+API_BASE_URL = "http://your-server-address:8081"
+```
+
+## Theme Configuration
+
+The UI appearance is customizable via `theme_config.json`:
+
+```json
+{
+    "background": {
+        "primary": "#0b1120",
+        "secondary": "#111827",
+        "input": "#020617"
+    },
+    "text": {
+        "primary": "#e5e7eb",
+        "secondary": "#94a3b8",
+        "placeholder": "#64748b",
+        "header": "#f8fafc"
+    },
+    "borders": {
+        "default": "#1e3a5f",
+        "input_default": "#334155",
+        "input_focus": "#38bdf8"
+    },
+    "confidence": {
+        "green": {"threshold_min": 95, "hex": "#22c55e"},
+        "yellow": {"threshold_min": 80, "hex": "#eab308"},
+        "orange": {"threshold_min": 60, "hex": "#f97316"},
+        "red": {"threshold_min": 0, "hex": "#ef4444"}
+    },
+    "accent": {
+        "primary": "#2563eb",
+        "hover": "#1d4ed8",
+        "glow": "#38bdf8"
+    }
+}
+```
+
+Edit `theme_config.json` and start the UI again to see changes.
+
+## Start with Docker
+
+Run the UI as a Docker container from the project root:
+
+```bash
+docker compose up --build -d htr-ui
+```
+
+Access at `http://localhost:7860`
+
+OR
+
+## Setup manually
 Activate the projects shared virtual environment from project root (/htr-core):
 ```bash
 source venv/bin/activate
@@ -88,23 +154,7 @@ Install dependencies:
 pip install gradio requests
 ```
 
-
-
-## Configuration
-
-The API base URL is defined in `ui.py`:
-
-```python
-API_BASE_URL = "http://localhost:8081"
-```
-
-If the backend API runs on a different host or port, update this value.
-
-```python
-API_BASE_URL = "http://your-server-address:8081"
-```
-
-## Running the UI
+### Running the UI
 
 Start the backend API first. Then run the UI from the `UI` folder:
 

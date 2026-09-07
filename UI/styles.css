@@ -1,15 +1,32 @@
+/* Theme CSS Variables - injected from theme_config.json */
+:root {
+    --bg-primary: #0b1120;
+    --bg-secondary: #111827;
+    --bg-input: #020617;
+    --text-primary: #e5e7eb;
+    --text-secondary: #94a3b8;
+    --text-placeholder: #64748b;
+    --text-header: #f8fafc;
+    --border-default: #1e3a5f;
+    --border-input: #334155;
+    --border-focus: #38bdf8;
+    --accent-primary: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-glow: #38bdf8;
+}
+
 /* Whole page */
 html,
 body {
-    background: #0b1120 !important;
+    background: var(--bg-primary) !important;
     margin: 0;
     min-height: 100vh;
 }
 
 /* Main Gradio container + theme variables */
 .gradio-container {
-    background: #0b1120 !important;
-    color: #e5e7eb !important;
+    background: var(--bg-primary) !important;
+    color: var(--text-primary) !important;
 
     width: 100vw !important;
     max-width: none !important;
@@ -17,50 +34,50 @@ body {
     padding: 2rem !important;
 
     /* Gradio theme variables */
-    --body-background-fill: #0b1120;
-    --body-background-fill-dark: #0b1120;
-    --body-text-color: #e5e7eb;
-    --body-text-color-subdued: #94a3b8;
+    --body-background-fill: var(--bg-primary);
+    --body-background-fill-dark: var(--bg-primary);
+    --body-text-color: var(--text-primary);
+    --body-text-color-subdued: var(--text-secondary);
 
-    --block-background-fill: #111827;
-    --block-background-fill-dark: #111827;
-    --block-border-color: #1e3a5f;
-    --block-border-color-dark: #1e3a5f;
-    --block-title-text-color: #e5e7eb;
-    --block-label-text-color: #e5e7eb;
-    --block-label-background-fill: #111827;
+    --block-background-fill: var(--bg-secondary);
+    --block-background-fill-dark: var(--bg-secondary);
+    --block-border-color: var(--border-default);
+    --block-border-color-dark: var(--border-default);
+    --block-title-text-color: var(--text-primary);
+    --block-label-text-color: var(--text-primary);
+    --block-label-background-fill: var(--bg-secondary);
 
-    --input-background-fill: #020617;
-    --input-background-fill-dark: #020617;
-    --input-border-color: #334155;
-    --input-border-color-focus: #38bdf8;
-    --input-placeholder-color: #64748b;
+    --input-background-fill: var(--bg-input);
+    --input-background-fill-dark: var(--bg-input);
+    --input-border-color: var(--border-input);
+    --input-border-color-focus: var(--border-focus);
+    --input-placeholder-color: var(--text-placeholder);
 
-    --button-primary-background-fill: linear-gradient(135deg, #2563eb, #38bdf8);
-    --button-primary-background-fill-hover: linear-gradient(135deg, #1d4ed8, #0ea5e9);
+    --button-primary-background-fill: linear-gradient(135deg, var(--accent-primary), var(--accent-glow));
+    --button-primary-background-fill-hover: linear-gradient(135deg, var(--accent-hover), var(--accent-glow));
     --button-primary-text-color: #ffffff;
 
-    --accordion-background-fill: #111827;
+    --accordion-background-fill: var(--bg-secondary);
 }
 
 /* Header */
 #app-title {
     text-align: center;
-    color: #f8fafc !important;
+    color: var(--text-header) !important;
     margin-bottom: 0.25rem;
 }
 
 #app-description {
     text-align: center;
-    color: #94a3b8 !important;
+    color: var(--text-secondary) !important;
     margin-bottom: 2rem;
 }
 
 /* Main panel wrappers only */
 .htr-panel,
 .result-panel {
-    background: #111827 !important;
-    border: 1px solid #1e3a5f !important;
+    background: var(--bg-secondary) !important;
+    border: 1px solid var(--border-default) !important;
     border-radius: 16px !important;
     padding: 1rem !important;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35) !important;
@@ -70,15 +87,15 @@ body {
 label,
 .label-wrap,
 .label-wrap span {
-    color: #e5e7eb !important;
+    color: var(--text-primary) !important;
     background: transparent !important;
 }
 
 /* Text areas*/
 textarea {
-    background: #020617 !important;
-    color: #e5e7eb !important;
-    border-color: #334155 !important;
+    background: var(--bg-input) !important;
+    color: var(--text-primary) !important;
+    border-color: var(--border-input) !important;
 }
 
 /* Output text styling */
@@ -88,7 +105,7 @@ textarea {
 
 /* Primary button */
 button.primary {
-    background: linear-gradient(135deg, #2563eb, #38bdf8) !important;
+    background: linear-gradient(135deg, var(--accent-primary), var(--accent-glow)) !important;
     color: #ffffff !important;
     border: none !important;
     border-radius: 999px !important;
@@ -96,7 +113,7 @@ button.primary {
 }
 
 button.primary:hover {
-    background: linear-gradient(135deg, #1d4ed8, #0ea5e9) !important;
+    background: linear-gradient(135deg, var(--accent-hover), var(--accent-glow)) !important;
     box-shadow: 0 0 18px rgba(56, 189, 248, 0.35) !important;
 }
 
@@ -106,19 +123,19 @@ h1,
 h2,
 h3,
 h4 {
-    color: #e5e7eb !important;
+    color: var(--text-primary) !important;
 }
 
 /* JSON / code output */
 pre,
 code {
-    background: #020617 !important;
+    background: var(--bg-input) !important;
     color: #dbeafe !important;
 }
 
 /* Footer */
 footer {
-    color: #64748b !important;
+    color: var(--text-placeholder) !important;
 }
 
 
@@ -143,12 +160,12 @@ footer {
 }
 
 #app-header-text h1 {
-    color: #f8fafc !important;
+    color: var(--text-header) !important;
     margin: 0 0 0.25rem 0;
 }
 
 #app-header-text p {
-    color: #94a3b8 !important;
+    color: var(--text-secondary) !important;
     margin: 0;
 }
 

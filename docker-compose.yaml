@@ -21,6 +21,26 @@ services:
       - archxai-internal
     command: ["python", "api.py"]
 
+  htr-ui:
+    image: archxai/htr-core:latest
+    container_name: htr-ui
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "7860:7860"
+    env_file:
+      - ./htr_core/.env
+    environment:
+      - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
+      - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
+    volumes:
+      - ./UI:/app/UI
+      - ./htr_models:/root/.cache/huggingface
+    networks:
+      - archxai-internal
+    command: ["sh", "-c", "pip install --break-system-packages -r UI/requirements.txt && python UI/ui.py"]
+
   htr-cli:
     image: archxai/htr-core:latest
     container_name: htr-cli-batch
@@ -42,3 +62,4 @@ services:
 networks:
   archxai-internal:
     external: true
+
