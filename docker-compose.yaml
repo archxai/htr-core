@@ -34,11 +34,14 @@ services:
     environment:
       - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
       - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
+      - API_BASE_URL=http://htr-api:8081
     volumes:
       - ./UI:/app/UI
       - ./htr_models:/root/.cache/huggingface
     networks:
       - archxai-internal
+    depends_on:
+      - htr-api
     command: ["sh", "-c", "pip install --break-system-packages -r UI/requirements.txt && python UI/ui.py"]
 
   htr-cli:

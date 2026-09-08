@@ -1,6 +1,7 @@
 from pathlib import Path
 import base64
 import json
+import os
 import gradio as gr
 import requests
 
@@ -10,7 +11,8 @@ CSS_PATH = BASE_DIR / "styles.css"
 THEME_CONFIG_PATH = BASE_DIR / "theme_config.json"
 LOGO_PATH = BASE_DIR / "logo.png"
 
-API_BASE_URL = "http://localhost:8081"
+# Load API base URL from environment (defaults to localhost for local development)
+API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8081")
 PROCESS_URL = f"{API_BASE_URL}/process"
 LANGUAGES_URL = f"{API_BASE_URL}/languages"
 
