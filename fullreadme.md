@@ -182,7 +182,46 @@ The engine is designed to be dynamically extensible. You can add new languages o
 
 📖 **See [Adding New Languages](addinglanguages.md)** for the detailed guide on model requirements and how to configure `languages.json`.
 
-### Option C: Python Library Integration
+### Option C: Web UI (Gradio)
+The Gradio web interface provides a user-friendly way to interact with the HTR engine. It connects to the API server and displays results with colored confidence indicators.
+
+#### 🚀 Starting the UI
+```bash
+# From project root
+docker compose up --build -d htr-ui
+```
+
+Or run directly with Python:
+```bash
+cd UI
+pip install gradio requests
+python ui.py
+```
+
+The UI will be available at `http://localhost:7860`.
+
+#### 🎨 Theme Customization
+The UI appearance can be customized by editing `UI/theme_config.json`:
+- Background colors
+- Text colors
+- Border colors
+- Confidence level colors (green/yellow/orange/red thresholds)
+- Accent colors for buttons
+
+Refresh the page after making changes.
+
+#### 📝 UI Features
+- Image upload with drag-and-drop
+- Language selection
+- Document type configuration
+- Force re-process option
+- Alternative result storage
+- Colored confidence indicators
+- Line-by-line results with individual confidence scores
+- Processing metrics
+- Raw JSON response viewer
+
+### Option D: Python Library Integration
 ```python
 from htr_core.service import HTRService
 import asyncio
@@ -217,6 +256,12 @@ htr-core/
     ├── service.py          # Pipeline Orchestrator (MinIO + DB + AI)
     ├── storage.py          # MinIO S3 Client Handler
     └── database.py         # Asyncpg Handler & Identity Guard logic
+└── UI/                     # Gradio web interface
+    ├── ui.py               # Main UI application
+    ├── styles.css          # Custom styling
+    ├── theme_config.json   # Theme configuration
+    ├── requirements.txt    # UI dependencies
+    └── README.md           # UI documentation
 ```
 
 ## ⚙️ Technical Specifications

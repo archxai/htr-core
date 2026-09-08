@@ -6,3 +6,4 @@ db_ref/
 .vscode/
 core.workspace*
 htr_models/*
+results/*

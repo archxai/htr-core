@@ -1,0 +1,203 @@
+/* Theme CSS Variables - injected from theme_config.json */
+:root {
+    --bg-primary: #0b1120;
+    --bg-secondary: #111827;
+    --bg-input: #020617;
+    --text-primary: #e5e7eb;
+    --text-secondary: #94a3b8;
+    --text-placeholder: #64748b;
+    --text-header: #f8fafc;
+    --border-default: #1e3a5f;
+    --border-input: #334155;
+    --border-focus: #38bdf8;
+    --accent-primary: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-glow: #38bdf8;
+}
+
+/* Whole page */
+html,
+body {
+    background: var(--bg-primary) !important;
+    margin: 0;
+    min-height: 100vh;
+}
+
+/* Main Gradio container + theme variables */
+.gradio-container {
+    background: var(--bg-primary) !important;
+    color: var(--text-primary) !important;
+
+    width: 100vw !important;
+    max-width: none !important;
+    min-height: 100vh !important;
+    padding: 2rem !important;
+
+    /* Gradio theme variables */
+    --body-background-fill: var(--bg-primary);
+    --body-background-fill-dark: var(--bg-primary);
+    --body-text-color: var(--text-primary);
+    --body-text-color-subdued: var(--text-secondary);
+
+    --block-background-fill: var(--bg-secondary);
+    --block-background-fill-dark: var(--bg-secondary);
+    --block-border-color: var(--border-default);
+    --block-border-color-dark: var(--border-default);
+    --block-title-text-color: var(--text-primary);
+    --block-label-text-color: var(--text-primary);
+    --block-label-background-fill: var(--bg-secondary);
+
+    --input-background-fill: var(--bg-input);
+    --input-background-fill-dark: var(--bg-input);
+    --input-border-color: var(--border-input);
+    --input-border-color-focus: var(--border-focus);
+    --input-placeholder-color: var(--text-placeholder);
+
+    --button-primary-background-fill: linear-gradient(135deg, var(--accent-primary), var(--accent-glow));
+    --button-primary-background-fill-hover: linear-gradient(135deg, var(--accent-hover), var(--accent-glow));
+    --button-primary-text-color: #ffffff;
+
+    --accordion-background-fill: var(--bg-secondary);
+}
+
+/* Header */
+#app-title {
+    text-align: center;
+    color: var(--text-header) !important;
+    margin-bottom: 0.25rem;
+}
+
+#app-description {
+    text-align: center;
+    color: var(--text-secondary) !important;
+    margin-bottom: 2rem;
+}
+
+/* Main panel wrappers only */
+.htr-panel,
+.result-panel {
+    background: var(--bg-secondary) !important;
+    border: 1px solid var(--border-default) !important;
+    border-radius: 16px !important;
+    padding: 1rem !important;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35) !important;
+}
+
+/* Labels */
+label,
+.label-wrap,
+.label-wrap span {
+    color: var(--text-primary) !important;
+    background: transparent !important;
+}
+
+/* Text areas*/
+textarea {
+    background: var(--bg-input) !important;
+    color: var(--text-primary) !important;
+    border-color: var(--border-input) !important;
+}
+
+/* Output text styling */
+.primary-output textarea {
+    line-height: 1.6;
+}
+
+/* Primary button */
+button.primary {
+    background: linear-gradient(135deg, var(--accent-primary), var(--accent-glow)) !important;
+    color: #ffffff !important;
+    border: none !important;
+    border-radius: 999px !important;
+    font-weight: 600 !important;
+}
+
+button.primary:hover {
+    background: linear-gradient(135deg, var(--accent-hover), var(--accent-glow)) !important;
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.35) !important;
+}
+
+/* Markdown/text */
+p,
+h1,
+h2,
+h3,
+h4 {
+    color: var(--text-primary) !important;
+}
+
+/* JSON / code output */
+pre,
+code {
+    background: var(--bg-input) !important;
+    color: #dbeafe !important;
+}
+
+/* Footer */
+footer {
+    color: var(--text-placeholder) !important;
+}
+
+
+/* Header with logo */
+#app-header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1.25rem;
+    margin-bottom: 2rem;
+}
+
+#app-logo {
+    width: 24rem;
+    height: 12rem;
+    object-fit: contain;
+    flex-shrink: 0;
+}
+
+#app-header-text {
+    text-align: left;
+}
+
+#app-header-text h1 {
+    color: var(--text-header) !important;
+    margin: 0 0 0.25rem 0;
+}
+
+#app-header-text p {
+    color: var(--text-secondary) !important;
+    margin: 0;
+}
+
+/* ==========================================================
+   Header mobile layout
+   On small screens: image on top, text below
+   ========================================================== */
+
+@media (max-width: 768px) {
+    #app-header {
+        flex-direction: column !important;
+        align-items: center !important;
+        justify-content: center !important;
+        gap: 0.75rem !important;
+        text-align: center !important;
+    }
+
+    #app-logo {
+        width: 100vw !important;
+    }
+
+    #app-header-text {
+        text-align: center !important;
+    }
+
+    #app-header-text h1 {
+        font-size: 1.6rem !important;
+        line-height: 1.2 !important;
+    }
+
+    #app-header-text p {
+        font-size: 0.95rem !important;
+        line-height: 1.4 !important;
+    }
+}
