@@ -5,9 +5,9 @@ import asyncio
 from pathlib import Path
 
 from htr_core.service import HTRService
-from htr_core.core import LANGUAGE_MAP
+from htr_core.core import LANGUAGE_REPO_MAP
 from htr_core.exceptions import HTRCoreError
-from htr_core.config import list_languages_with_metadata, clear_validation_cache
+from htr_core.config import clear_validation_cache
 
 # Logging settings
 logging.basicConfig(
@@ -28,7 +28,6 @@ async def run_pipeline(args):
     
     try:
         print(f"[*] Loading HTR models for language: {args.lang}...")
-        # Note: mode is NOT passed to constructor anymore - it goes to process_image()
         service = HTRService(language=args.lang, device=args.device)
         print("[*] Connecting to ArchXAI PostgreSQL database...")
         await service.start()
@@ -62,7 +61,6 @@ async def run_pipeline(args):
     for img_path in files_to_process:
         print(f"\n>>> Processing: {img_path.name}")
         try:
-            # Pass mode to process_image() instead of constructor (matches api.py)
             result = await service.process_image(
                 img_path, 
                 doc_type=args.doc_type, 
@@ -73,13 +71,11 @@ async def run_pipeline(args):
 
             if result["status"] == "skipped":
                 print(f"[S] Image already processed. Skipping.")
-                # Print a short preview of the text so the user can see what already exists
                 print(f"    Preview: {result['text'][:100]}...") 
                 skipped_count += 1
                 continue
 
             if result["status"] == "success":
-                # PERFORMANCE REPORT
                 m = result.get("metrics")
                 if m:
                     print("="*30)
@@ -93,13 +89,11 @@ async def run_pipeline(args):
                     print(f" Lines per second:{m['lines_per_sec']:.2f} lines/s")
                     print("="*30)
 
-                # Export to file if output directory is specified
                 if args.output_dir:
                     out_dir = Path(args.output_dir)
                     out_dir.mkdir(parents=True, exist_ok=True)
                     lines = result.get("lines", [])
                     full_text = "\n".join([f"{i+1:02d}. {l['text']}" for i, l in enumerate(lines)])
-                    # Add model version to filename so different models don't overwrite each other
                     model_slug = result.get('model_version', 'default').replace('/', '_').replace('@', '_')
                     out_file = out_dir / f"{img_path.stem}_{model_slug}.txt"
                     out_file.write_text(full_text, encoding="utf-8")
@@ -120,8 +114,7 @@ async def run_pipeline(args):
     await service.stop()
 
 def main():
-    # Get available languages dynamically from config
-    available_langs = sorted(LANGUAGE_MAP.keys())
+    available_langs = sorted(LANGUAGE_REPO_MAP.keys())
     
     parser = argparse.ArgumentParser(
         description=f"ArchXAI HTR CLI - Supported languages: {', '.join(available_langs)}",
@@ -129,7 +122,6 @@ def main():
     )
     parser.add_argument("input", help="File or directory")
     
-    # Use available languages from LANGUAGE_MAP for dynamic choices
     lang_choices = [l.capitalize() for l in available_langs]
     parser.add_argument("--lang", choices=lang_choices, default="Finnish", help="Language of the text")
     parser.add_argument("--mode", choices=["Fast", "Balanced", "Accurate"], default="Balanced", 
@@ -148,13 +140,12 @@ def main():
     
     args = parser.parse_args()
 
-    # Handle utility commands
     if args.list_langs:
         from htr_core.config import get_language_descriptions
         print("\n" + "="*50)
         print(" AVAILABLE LANGUAGES")
         print("="*50)
-        for lang, repo in LANGUAGE_MAP.items():
+        for lang, repo in LANGUAGE_REPO_MAP.items():
             desc = get_language_descriptions().get(lang)
             print(f"  - {lang.capitalize():12} → {repo}")
             if desc:
@@ -163,7 +154,6 @@ def main():
         return
     
     if args.clear_cache:
-        from htr_core.config import clear_validation_cache
         count = clear_validation_cache()
         print(f"✅ Cleared {count} entries from model validation cache.")
         return

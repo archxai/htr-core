@@ -122,7 +122,7 @@ class HTRProcessResponse(BaseModel):
 # =============================================================================
 
 # Fields to exclude from API response (still saved to DB)
-RESPONSE_EXCLUDED_FIELDS = {"region_coords", "bbox", "polygon"}
+RESPONSE_EXCLUDED_FIELDS = {"region_coords", "bbox", "polygon", "segment_coords"}
 
 
 def _serialize_value(value: Any) -> Any:
@@ -152,7 +152,7 @@ def _serialize_htr_response(result: Dict[str, Any]) -> Dict[str, Any]:
     """
     Serialize HTR service response to JSON-compatible format.
     
-    Excludes certain fields from the API response (like region_coords)
+    Excludes certain fields from the API response (like segment_coords)
     but these are still persisted to the database.
     """
     serialized = {}
@@ -342,7 +342,7 @@ async def process_image(
         )
         
         # Serialize response to ensure JSON compatibility
-        # Note: region_coords is excluded here but still saved to DB
+        # Note: segment_coords is excluded here but still saved to DB
         serialized_result = _serialize_htr_response(result)
         
         return JSONResponse(content=serialized_result)

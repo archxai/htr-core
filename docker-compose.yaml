@@ -13,7 +13,7 @@ services:
       - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
       - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
       - PUBLIC_URL=true
-      - NGROK_AUTHTOKEN=3IApl817YPmIMiTu5oVtDQ4BW1K_4hBj1pW5UnsGHFHJ4a4bu #Note this is just for reference and doesn't work --> create your own key and paste it here
+      - NGROK_AUTHTOKEN=3IMCvJjhwop3Btw0Q6pdkpNP1DE_6mgMNKwJvN1B2FNP8CMCk #Note this is just for reference and doesn't work --> create your own key and paste it here
     volumes:
       - ./testfiles:/app/testfiles
       - ./htr_models:/root/.cache/huggingface
@@ -42,7 +42,7 @@ services:
       - archxai-internal
     depends_on:
       - htr-api
-    command: ["sh", "-c", "pip install --break-system-packages -r UI/requirements.txt && python UI/ui.py"]
+    command: ["python", "UI/ui.py"]
 
   htr-cli:
     image: archxai/htr-core:latest
