@@ -10,7 +10,7 @@ The engine is designed to be hardware-agnostic and can be integrated into CLI to
 - **Identity Guard & CAS**: Implements **Content-Addressable Storage (CAS)**. Images are hashed (SHA256) before processing; the hash serves as the unique key in MinIO and the database, automatically preventing duplicate storage and skipping redundant AI inference.
 - **Versioned Transcriptions (`--alternative`)**: Supports multi-model evaluation. Users can process the same image with different language models or versions, storing multiple transcription results for the same image for comparison and quality benchmarking.
 - **Dynamic Model Metadata**: Automatically extracts and stores model identifiers (Repo ID, Architecture, and Transformers version) from HuggingFace configurations, ensuring full traceability of every transcription.
-- **State-Aware Processing**: Integrated tracking of document lifecycles (Detection $\rightarrow$ Recognition $\rightarrow$ Finished) with an automatic **Orphan Cleanup** mechanism that purges "ghost" documents from the database on startup.
+- **State-Aware Processing**: Integrated tracking of document lifecycles (Detection → Recognition → Finished) with an automatic **Orphan Cleanup** mechanism that purges "ghost" documents from the database on startup.
 - **Deep CPU & GPU Optimizations**: 
     - **VRAM Protection**: Implements an asynchronous inference lock to prevent Out-of-Memory (OOM) crashes during high-concurrency batch processing.
     - **Dynamic Quantization (int8)**: Reduces model size and increases inference speed on CPUs.
@@ -18,48 +18,164 @@ The engine is designed to be hardware-agnostic and can be integrated into CLI to
     - **Adaptive Batching**: Automatically adjusts batch sizes (e.g., 1 for CPU, 16 for GPU) to optimize memory bandwidth.
 - **Smart Text Ordering**: A graph-based topological sort using a Directed Acyclic Graph (DAG) ensures text lines are read in the correct logical sequence, regardless of detection order.
 - **Variable Image Support**: Custom monkey-patches to ViT embeddings allow the model to handle long, rectangular text lines (1024x192) without distortion.
+- **Remote Model Support**: Cyrillic recognition uses a dedicated microservice for optimized ONNX inference.
 
 ---
 
-## 🛠 Installation & Setup
+## 🌍 Supported Languages
 
-### 1. PyTorch Installation
+| Language | Model | Backend | Notes |
+|----------|-------|---------|-------|
+| **Finnish** | `Kansallisarkisto/multicentury-htr-model-onnx` | Local ONNX | Multi-century optimized |
+| **Swedish** | `Kansallisarkisto/multicentury-htr-model-onnx` | Local ONNX | Multi-century optimized |
+| **Estonian** | `Kansallisarkisto/estonian-large-handwritten` | Local PyTorch | 19th-century manuscripts |
+| **Latvian** | `Kansallisarkisto/latvian-large-handwritten` | Local PyTorch | Historical texts |
+| **Russian** | `Kansallisarkisto/cyrillic-large-handwritten-onnx` | Remote ONNX | Dedicated microservice |
+
+---
+
+## 🚢 Deployment Options
+
+Choose the deployment method that matches your environment:
+
+| Method | Use Case | Full Features* |
+|--------|----------|----------------|
+| **Docker Compose** | Production / Recommended | ✅ All features |
+| **Local Installation** | Development / Custom setup | ✅ All features |
+| **Docker Only (API)** | Quick API testing | ⚠️ Limited** |
+
+*Full features = Identity Guard, Alternative Processing, MinIO Storage, DB Persistence
+**Local installation still required for CLI and library integration
+
+---
+
+## 🐳 Option A: Docker Compose (Recommended)
+
+This is the recommended deployment method. It starts all services including the HTR API, database, and MinIO storage.
+
+### 1. Clone the Repository
+```bash
+git clone https://github.com/archxai/htr-core
+cd htr-core
+```
+
+### 2. Start All Services
+```bash
+docker compose up -d
+```
+
+To see logs in real-time (instead of running in background):
+```bash
+docker compose up --build
+```
+
+### 3. Verify Services
+```bash
+# Check service health
+curl http://localhost:8081/health
+
+# Access Swagger UI
+open http://localhost:8081/docs
+```
+
+### 4. Access Infrastructure Services
+| Service | URL | Credentials |
+|---------|-----|-------------|
+| **HTR API** | http://localhost:8081 | - |
+| **Swagger UI** | http://localhost:8081/docs | - |
+| **Adminer (DB GUI)** | http://localhost:8080 | `archxai_user` / `archxai_pass123` |
+| **MinIO Console** | http://localhost:9001 | `archxai_admin` / `archxai_secure_password_123` |
+
+### Stopping Services
+```bash
+docker compose down          # Stop containers
+docker compose down -v       # Stop and remove volumes (destructive!)
+```
+
+---
+
+## 💻 Option B: Local Installation (Without Containers)
+
+Use this method for development, custom deployments, or when running directly on your machine.
+
+### Prerequisites
+
+| Requirement | Version | Notes |
+|-------------|---------|-------|
+| Python | 3.10+ | Required |
+| Docker | 24+ | For infrastructure only |
+| Git | Any | For cloning |
+
+### Step 1: Install System Dependencies
+
+**Ubuntu/Debian:**
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+    git \
+    libgl1 \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender-dev \
+    libgomp1 \
+    poppler-utils \
+    libcairo2-dev \
+    pkg-config \
+    python3-dev
+```
+
+**macOS:**
+```bash
+brew install poppler glib cairo
+```
+
+### Step 2: Install PyTorch
+
 **Critical:** Install PyTorch separately to match your hardware before installing the HTR Core. Visit the [Official PyTorch Page](https://pytorch.org/get-started/locally/).
 
-- **NVIDIA GPU (Example CUDA 12.1):** 
-  `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121`
-- **CPU Only:** 
-  `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`
+**NVIDIA GPU (CUDA 12.1):**
+```bash
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+```
 
-### 2. Install HTR Core
+**CPU Only:**
+```bash
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+```
+
+### Step 3: Clone and Install HTR Core
 ```bash
 git clone https://github.com/archxai/htr-core
 cd htr-core
 pip install -e .
 ```
 
-### 3. Infrastructure Deployment (Strongly Recommended)
-To unlock the **Identity Guard**, **Alternative Processing**, and **MinIO Storage**, the `db-core` infrastructure is required.
+### Step 4: Start Infrastructure (Docker Required)
 
-**Deploy via `db-core`:**
-The infrastructure is provided as a Dockerized solution including **PostgreSQL 18**, **MinIO (S3)**, and **Adminer**.
+Even with local installation, the infrastructure services (PostgreSQL + MinIO) run in Docker:
 
-1. Clone the infrastructure repository: [github.com/archxai/db-core](https://github.com/archxai/db-core).
-2. Run `docker compose up -d`. If you wan't to see the container logs in console directly, run without `-d`. Build if needed with `docker compose up --build` 
-3. Access the Adminer DB GUI via `http://localhost:8080` and the MinIO Console via `http://localhost:9001`. Or **replace the localhost** with your server true/internal IP. For example `http://192.168.35.130/9001 `
+```bash
+# Start only the infrastructure services
+docker compose up -d postgres minio adminer
 
-### 4. Environment Configuration
-There should be a `.env` file in the `htr-core` root with the following content to connect the engine to the db-core storate infrastructure (postgres + minio). If not create it:
+# Verify infrastructure is running
+docker compose ps
+```
+
+### Step 5: Configure Environment
+
+Create a `.env` file in the `htr-core` root:
+
 ```env
 # Database Configuration
-# Note that these credentials are for development purposes only. In production, use environment variables or a secrets manager to store sensitive information securely.
 DB_HOST=localhost
 DB_PORT=5432
 DB_NAME=archxai_db
 DB_USER=archxai_user
 DB_PASS=archxai_pass123
 
-# --- MinIO Configuration ---
+# MinIO Configuration
 MINIO_ROOT_USER=archxai_admin
 MINIO_ROOT_PASSWORD=archxai_secure_password_123
 MINIO_DATA_PATH=./minio_data
@@ -70,85 +186,81 @@ MINIO_BUCKET=archxai-images
 LOG_LEVEL=INFO
 ```
 
+### Step 6: Run the Application
+
+**API Server:**
+```bash
+python api.py
+# Server starts on http://0.0.0.0:8081
+```
+
+**CLI:**
+```bash
+python cli.py /path/to/images/ --lang Finnish
+```
+
+**Python Library:**
+```python
+from htr_core.service import HTRService
+import asyncio
+
+async def main():
+    service = HTRService(language="Finnish", device="cpu")
+    await service.start()
+    result = await service.process_image("document.jpg")
+    print(f"Transcription: {result['text']}")
+    await service.stop()
+
+asyncio.run(main())
+```
+
 ---
 
+## 🧪 Option C: Docker API Only (Limited)
 
+Use this for quick API testing without setting up the full infrastructure.
 
+### Start API Container
+```bash
+docker run -p 8081:8081 \
+  -e DB_HOST=your-postgres-host \
+  -e MINIO_ENDPOINT=your-minio-host:9000 \
+  archxai/htr-core:latest
+```
+
+> ⚠️ **Note:** This mode has limited functionality. The API will start but database and storage operations will fail without proper infrastructure.
+
+---
 
 ## 💻 Usage
 
-### Option A: Command Line Interface (CLI)
-The CLI orchestrates the full pipeline: **Identity Check $\rightarrow$ MinIO Upload $\rightarrow$ Detection $\rightarrow$ Transcription $\rightarrow$ DB Persistence**.
+### Command Line Interface (CLI)
+The CLI orchestrates the full pipeline: **Identity Check → MinIO Upload → Detection → Transcription → DB Persistence**.
 
-#### 🚀 Running on GPU (CUDA)
+#### Running on GPU (CUDA)
 ```bash
-python cli.py /path/to/images/ --lang Estonian --device cuda --output-dir ./results
+python cli.py /path/to/images/ --lang Estonian --device cuda
 ```
 
-#### ⚡ Running on CPU (Optimized)
+#### Running on CPU (Optimized)
 ```bash
-python cli.py /path/to/images/ --lang Finnish --device cpu --output-dir ./results
+python cli.py /path/to/images/ --lang Finnish --device cpu
 ```
 
 **Key CLI Arguments:**
 | Argument | Description | Default |
 | :--- | :--- | :--- |
 | `input` | Path to image or directory (Required) | N/A |
-| `--lang` | `Finnish`, `Swedish`, `Estonian`, `Latvian` | `Finnish` |
-| `--mode` | Confidence: `Fast`, `Balanced`, `Detailed` | `Balanced` |
+| `--lang` | `Finnish`, `Swedish`, `Estonian`, `Latvian`, `Russian` | `Finnish` |
+| `--mode` | Confidence: `Fast`, `Balanced`, `Accurate` | `Balanced` |
 | `--device` | `cuda` or `cpu` | `None` (Auto) |
 | `--rerun` | Force re-process: deletes data from both DB and MinIO | `False` |
 | `--alternative`| Allow storing multiple model results for the same image | `False` |
 | `--doc-type` | Category for DB record | `Historical_Manuscript` |
 
-#### 📝 Example Execution Output
+### API Server (FastAPI)
 
-**Standard Pipeline Run (with Identity Guard skipping):**
-```text
-[*] Loading HTR models for language: Latvian...
-[*] Connecting to ArchXAI PostgreSQL database...
-[+] System ready.
-
->>> Processing: Latvia.jpg
-[S] Image already processed. Skipping AI inference.
-```
-
-**Running with `--alternative` (Different Model):**
-```text
->>> Processing: Latvia.jpg
-[*] --alternative active: Checking if this specific model has processed the image...
-2026-05-18 15:20:10 - htr_core - INFO - Detection completed...
-[+] Successfully processed: Latvia.jpg (Stored as: 35906b9f...jpg)
-```
-
-### Option B: API Server (FastAPI)
-The FastAPI server provides a RESTful interface to the HTR engine with automatic documentation, language selection, and all pipeline features. The same features than in command line are usable also via API.
-
-#### 🚀 Starting the API Server
-```bash
-# Activate your Python environment
-cd htr-core
-
-# Start the server
-python api.py
-```
-
-The server will start on `http://0.0.0.0:8081` by default.
-
-#### 🌐 Accessing the Interactive Documentation
-Once the server is running, visit the auto-generated interactive API documentation at:
-
-**Swagger UI**: `http://localhost:8081/docs` or again `http://youripaddress/8081/docs`
-
-This interactive interface allows you to:
-- View all available endpoints (`/process`, `/health`)
-- See parameter descriptions and examples
-- Test the API directly from your browser
-- Download the API specification in OpenAPI format
-
-#### 📝 Example API Requests
-
-**Process an image (Finnish language, default settings):**
+#### Process an image (Finnish language, default settings):
 ```bash
 curl -X 'POST' \
   'http://localhost:8081/process' \
@@ -156,15 +268,15 @@ curl -X 'POST' \
   -F 'file=@document.jpg'
 ```
 
-**Process an image with specific options:**
+#### Process an image with Russian Cyrillic text:
 ```bash
 curl -X 'POST' \
-  'http://localhost:8081/process?lang=Estonian&doc_type=Church_Record&rerun=true' \
+  'http://localhost:8081/process?lang=Russian&doc_type=Historical_Manuscript' \
   -H 'accept: application/json' \
-  -F 'file=@document.jpg'
+  -F 'file=@russian_document.jpg'
 ```
 
-**Check server health:**
+#### Check server health:
 ```bash
 curl -X 'GET' 'http://localhost:8081/health' -H 'accept: application/json'
 ```
@@ -172,27 +284,20 @@ curl -X 'GET' 'http://localhost:8081/health' -H 'accept: application/json'
 **Key API Query Parameters:**
 | Parameter | Description | Default |
 | :--- | :--- | :--- |
-| `lang` | Language of the text (`Finnish`, `Swedish`, `Estonian`, `Latvian`) | `Finnish` |
+| `lang` | Language: `Finnish`, `Swedish`, `Estonian`, `Latvian`, `Russian` | `Finnish` |
+| `mode` | Inference mode: `Fast`, `Balanced`, `Accurate` | `Balanced` |
 | `doc_type` | Document category for database | `Historical_Manuscript` |
 | `rerun` | Force re-process: deletes previous DB and MinIO data | `false` |
-| `alternative` | Allow storing new results for the same image using a different model version | `false` |
+| `alternative` | Allow storing new results for the same image | `false` |
+| `merge_lines` | Merge overlapping line detections | `true` |
 
-### 🌍 Extending Language Support
-The engine is designed to be dynamically extensible. You can add new languages or custom TrOCR models from HuggingFace without modifying the source code.
+### Web UI (Gradio)
 
-📖 **See [Adding New Languages](addinglanguages.md)** for the detailed guide on model requirements and how to configure `languages.json`.
-
-### Option C: Web UI (Gradio)
-The Gradio web interface provides a user-friendly way to interact with the HTR engine. It connects to the API server and displays results with colored confidence indicators.
-
-#### 🚀 Starting the UI
 ```bash
 # From project root
 docker compose up --build -d htr-ui
-```
 
-Or run directly with Python:
-```bash
+# Or run directly
 cd UI
 pip install gradio requests
 python ui.py
@@ -200,45 +305,18 @@ python ui.py
 
 The UI will be available at `http://localhost:7860`.
 
-#### 🎨 Theme Customization
-The UI appearance can be customized by editing `UI/theme_config.json`:
-- Background colors
-- Text colors
-- Border colors
+#### Theme Customization
+Edit `UI/theme_config.json` to customize:
+- Background, text, and border colors
 - Confidence level colors (green/yellow/orange/red thresholds)
-- Accent colors for buttons
 
-Refresh the page after making changes.
+---
 
-#### 📝 UI Features
-- Image upload with drag-and-drop
-- Language selection
-- Document type configuration
-- Force re-process option
-- Alternative result storage
-- Colored confidence indicators
-- Line-by-line results with individual confidence scores
-- Processing metrics
-- Raw JSON response viewer
+## 🌍 Extending Language Support
 
-### Option D: Python Library Integration
-```python
-from htr_core.service import HTRService
-import asyncio
+The engine is designed to be dynamically extensible. You can add new languages or custom TrOCR models from HuggingFace without modifying the source code.
 
-async def main():
-    # Initialize service (Connects to DB and MinIO)
-    service = HTRService(language="Finnish", device="cuda")
-    await service.start()
-    
-    # Process image
-    result = await service.process_image("document.jpg")
-    print(f"Transcription: {result['text']}")
-    
-    await service.stop()
-
-asyncio.run(main())
-```
+📖 **See [Adding New Languages](addinglanguages.md)** for the detailed guide on model requirements and how to configure `languages.json`.
 
 ---
 
@@ -247,15 +325,28 @@ asyncio.run(main())
 ```text
 htr-core/
 ├── pyproject.toml          # Package metadata and dependencies
-├── README.md               # Project documentation
+├── README.md               # Quick start guide
+├── fullreadme.md           # This detailed documentation
+├── addinglanguages.md      # Language extension guide
+├── docker-compose.yaml     # Docker orchestration
+├── Dockerfile              # Container build definition
 ├── cli.py                  # Async orchestrator and CLI wrapper
 ├── api.py                  # FastAPI server with interactive docs
+├── languages.json          # Language model configuration
 └── htr_core/               # Core library source code
     ├── __init__.py         # Package entry point
     ├── core.py             # HTR Engine, Model Logic, and Graph Ordering
     ├── service.py          # Pipeline Orchestrator (MinIO + DB + AI)
     ├── storage.py          # MinIO S3 Client Handler
-    └── database.py         # Asyncpg Handler & Identity Guard logic
+    ├── database.py         # Asyncpg Handler & Identity Guard logic
+    ├── models.py           # Pydantic data models
+    ├── config.py           # Configuration and language loading
+    ├── segmentation.py     # RF-DETR text detection
+    ├── recognition.py      # TrOCR text recognition
+    ├── recognition_backends.py  # Local/Remote backend abstraction
+    ├── processing.py       # Image processing utilities
+    ├── reading_order.py    # Graph-based reading order
+    └── exceptions.py       # Custom exception hierarchy
 └── UI/                     # Gradio web interface
     ├── ui.py               # Main UI application
     ├── styles.css          # Custom styling
@@ -264,14 +355,18 @@ htr-core/
     └── README.md           # UI documentation
 ```
 
+---
+
 ## ⚙️ Technical Specifications
 
 - **Line Detection**: `RFDETRSeg2XLarge` (DINOv2 Backbone).
-- **Transcription**: `VisionEncoderDecoderModel` (TrOCR).
+- **Transcription**: `VisionEncoderDecoderModel` (TrOCR) with ONNX optimization.
 - **Storage**: Hybrid PostgreSQL 18 + MinIO (S3-Compatible).
 - **Concurrency**: Hybrid Async I/O (DB/Storage) and Synchronous compute (PyTorch).
 - **Memory Management**: `asyncio.Lock` for GPU VRAM protection and dynamic `qint8` quantization.
 - **Positioning**: ViT embedding patches applied to handle non-square aspect ratios.
+
+---
 
 ## 📜 License
 [Specify your license, e.g., MIT / Apache, etc.]

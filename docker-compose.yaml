@@ -2,67 +2,51 @@ services:
   htr-api:
     image: archxai/htr-core:latest
     container_name: htr-api
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "8081:8081"
-    env_file:
-      - ./htr_core/.env
+    build: {context: ., dockerfile: Dockerfile}
+    ports: ["8081:8081"]
+    env_file: [./htr_core/.env]
     environment:
-      - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
-      - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
-      - PUBLIC_URL=true
-      - NGROK_AUTHTOKEN=3IMCvJjhwop3Btw0Q6pdkpNP1DE_6mgMNKwJvN1B2FNP8CMCk #Note this is just for reference and doesn't work --> create your own key and paste it here
-    volumes:
-      - ./testfiles:/app/testfiles
-      - ./htr_models:/root/.cache/huggingface
-    networks:
-      - archxai-internal
-    command: ["python", "api.py"]
-
-  htr-ui:
-    image: archxai/htr-core:latest
-    container_name: htr-ui
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "7860:7860"
-    env_file:
-      - ./htr_core/.env
-    environment:
-      - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
-      - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
-      - API_BASE_URL=http://htr-api:8081
-    volumes:
-      - ./UI:/app/UI
-      - ./htr_models:/root/.cache/huggingface
-    networks:
-      - archxai-internal
+      HF_HOME: ${HF_HOME:-/root/.cache/huggingface}
+      HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
+      HTR_LANGUAGES_FILE: /app/languages.json
+    volumes: [./testfiles:/app/testfiles, ./htr_models:/root/.cache/huggingface]
+    networks: [archxai-internal]
+    command: ["python","api.py"]
     depends_on:
-      - htr-api
-    command: ["python", "UI/ui.py"]
-
+      cyrillic-recognition-api: {condition: service_healthy}
   htr-cli:
     image: archxai/htr-core:latest
     container_name: htr-cli-batch
-    build:
-      context: .
-      dockerfile: Dockerfile
-    env_file:
-      - ./htr_core/.env
+    build: {context: ., dockerfile: Dockerfile}
+    env_file: [./htr_core/.env]
     environment:
-      - HF_HOME=${HF_HOME:-/root/.cache/huggingface}
-      - HF_HUB_CACHE=${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
+      HF_HOME: ${HF_HOME:-/root/.cache/huggingface}
+      HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
+      HTR_LANGUAGES_FILE: /app/languages.json
+    volumes: [./images:/images:ro, ./htr_models:/root/.cache/huggingface]
+    networks: [archxai-internal]
+    command: ["python","cli.py","/images","--lang","finnish"]
+    profiles: [batch]
+  cyrillic-recognition-api:
+    image: archxai/cyrillic-recognition:latest
+    container_name: cyrillic-recognition-api
+    build:
+      context: ./cyrillic-recognition
+      dockerfile: Dockerfile
+    environment:
+      MODEL_ID: Kansallisarkisto/cyrillic-large-handwritten-onnx
+      MODEL_REVISION: main
+      EXECUTION_PROVIDER: ${CYRILLIC_EXECUTION_PROVIDER:-CPUExecutionProvider}
+      BATCH_SIZE: ${CYRILLIC_BATCH_SIZE:-10}
+      MAX_NEW_TOKENS: ${CYRILLIC_MAX_NEW_TOKENS:-128}
+      NUM_BEAMS: ${CYRILLIC_NUM_BEAMS:-1}
+      HF_HOME: /root/.cache/huggingface
     volumes:
-      - ./images:/images:ro
-      - ./htr_models:/root/.cache/huggingface
+      - ./cyrillic_models:/root/.cache/huggingface
+    ports:
+      - "8091:8091"
     networks:
       - archxai-internal
-    command: ["python", "cli.py", "/images", "--lang", "Finnish"]
-
+    restart: unless-stopped
 networks:
-  archxai-internal:
-    external: true
-
+  archxai-internal: {external: true}

@@ -1,487 +1,453 @@
+# htr_core/service.py
 """
-HTR Service Module
-==================
-High-level service orchestrating the complete HTR pipeline.
-Manages preprocessing (via external API), inference, storage, and database persistence.
+HTR Service - Pipeline Orchestrator
+====================================
 """
-import os
-import io
-import logging
-import hashlib
+
 import asyncio
-from typing import Tuple, Optional, Dict, Any, Union
+import base64
+import hashlib
+import io
+import json
+import logging
+import os
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import httpx
-import numpy as np
-from PIL import Image, ImageOps
-from pydantic import BaseModel
+from PIL import Image
 
 from .core import HTRStandaloneProcessor
-from .processing import crop_line_with_polygon
-from .models import LineResult
 from .database import AsyncArchXAIDatabaseHandler
-from .storage import MinIOStorageHandler
-from .config import (
-    PREPROCESSING_ENABLED,
-    PREPROCESS_URL,
-    PREPROCESS_TIMEOUT,
-    PREPROCESSING_METHOD,
-    DEBUG_MODE,
-    CONFIDENCE_RETRY_THRESHOLD,
-    IMAGE_ENHANCE_URL,
-    IMAGE_ENHANCE_TIMEOUT,
-)
 from .exceptions import HTRCoreError
+from .storage import MinIOStorageHandler
 
-logger = logging.getLogger("htr_core.service")
+logger = logging.getLogger(__name__)
+
+# MIME type mapping
+MIME_TYPES = {
+    'JPEG': 'image/jpeg', 'JPG': 'image/jpeg', 'PNG': 'image/png',
+    'GIF': 'image/gif', 'TIFF': 'image/tiff', 'BMP': 'image/bmp',
+    'WEBP': 'image/webp',
+}
+
+# Bit depth mapping
+MODE_BIT_DEPTH = {
+    '1': 1, 'L': 8, 'LA': 16, 'P': 8, 'PA': 16,
+    'RGB': 24, 'RGBX': 32, 'RGBA': 32, 'CMYK': 32,
+    'YCbCr': 24, 'LAB': 24, 'HSV': 24,
+}
+
+# EXIF resolution unit mapping (standard EXIF tag 296)
+EXIF_RESOLUTION_UNIT_MAP = {
+    1: 'none',
+    2: 'inch',
+    3: 'cm',
+    4: 'mm',
+    5: 'um',
+}
 
 
-# =============================================================================
-# PREPROCESSING (External API Only)
-# =============================================================================
-
-def _preprocess_image_api(image: Image.Image) -> Tuple[Image.Image, Optional[str]]:
-    """
-    Preprocess image using the external image-enhance microservice API.
-    This is the Single Source of Truth for image preprocessing.
-    Available methods: denoise, denoise_strong, stretch, none
-    """
+def _parse_exif_datetime(exif_string: Optional[str]) -> Optional[datetime]:
+    """Parse EXIF datetime string to datetime object."""
+    if not exif_string:
+        return None
     try:
-        import base64
+        parsed = datetime.strptime(exif_string, "%Y:%m:%d %H:%M:%S")
+        return parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        logger.debug(f"Failed to parse EXIF datetime: {exif_string}")
+        return None
 
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        image_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
-        with httpx.Client(timeout=PREPROCESS_TIMEOUT) as client:
-            response = client.post(
-                PREPROCESS_URL,
-                json={
-                    "image_base64": image_base64,
-                    "method": PREPROCESSING_METHOD,
-                    "return_base64": True
-                }
-            )
-            response.raise_for_status()
+def _parse_exif_resolution_unit(value: Optional[int]) -> Optional[str]:
+    """Parse EXIF resolution unit to human-readable string."""
+    if value is None:
+        return None
+    return EXIF_RESOLUTION_UNIT_MAP.get(value)
 
-            result = response.json()
-            preprocessed_base64 = result["preprocessed_base64"]
-            method_used = result["method_used"]
 
-            preprocessed_bytes = base64.b64decode(preprocessed_base64)
-            preprocessed_image = Image.open(io.BytesIO(preprocessed_bytes))
-
-            if DEBUG_MODE:
-                logger.info(
-                    f"Preprocessing | Method: {method_used} | "
-                    f"Original: {result['original_size_bytes']}B -> "
-                    f"Preprocessed: {result['preprocessed_size_bytes']}B"
-                )
-
-            return preprocessed_image, method_used
-
-    except httpx.TimeoutException:
-        logger.warning(f"Preprocessing API timeout ({PREPROCESS_TIMEOUT}s), using original image")
-        return image, None
-    except httpx.HTTPStatusError as e:
-        logger.warning(f"Preprocessing API error ({e.response.status_code}), using original image")
-        return image, None
+def extract_metadata_from_image(
+    img: Image.Image,
+    image_bytes: bytes,
+    original_filename: Optional[str] = None
+) -> Dict[str, Any]:
+    """Extract comprehensive metadata from a PIL Image."""
+    width, height = img.size
+    format_str = img.format or "UNKNOWN"
+    mime_type = MIME_TYPES.get(format_str.upper(), "application/octet-stream")
+    
+    extension = None
+    if original_filename:
+        ext = Path(original_filename).suffix.lower()
+        extension = ext.lstrip(".") if ext else None
+    
+    color_mode = img.mode
+    bit_depth = MODE_BIT_DEPTH.get(img.mode)
+    has_alpha = color_mode in ("RGBA", "LA", "PA") and color_mode.endswith("A")
+    
+    compression_type = format_str
+    compression_quality = None
+    
+    # EXIF extraction
+    raw_exif_data = None
+    exif_make = exif_model = exif_datetime_str = exif_software = None
+    exif_datetime: Optional[datetime] = None
+    exif_orientation = exif_x_resolution = exif_y_resolution = None
+    exif_resolution_unit: Optional[str] = None
+    
+    try:
+        exif = img.getexif()
+        if exif:
+            raw_exif_data = {str(k): str(v) for k, v in exif.items()}
+            exif_make = str(exif.get(271)) if 271 in exif else None
+            exif_model = str(exif.get(272)) if 272 in exif else None
+            exif_datetime_str = str(exif.get(306)) if 306 in exif else None
+            exif_datetime = _parse_exif_datetime(exif_datetime_str)
+            exif_software = str(exif.get(305)) if 305 in exif else None
+            exif_orientation = exif.get(274)
+            exif_x_resolution = float(exif.get(282)) if 282 in exif and exif.get(282) else None
+            exif_y_resolution = float(exif.get(283)) if 283 in exif and exif.get(283) else None
+            exif_resolution_unit_raw = exif.get(296)
+            exif_resolution_unit = _parse_exif_resolution_unit(exif_resolution_unit_raw)
     except Exception as e:
-        logger.warning(f"Preprocessing API unavailable ({e}), using original image")
-        return image, None
+        logger.debug(f"EXIF extraction failed: {e}")
+    
+    return {
+        "file_size_bytes": len(image_bytes),
+        "image_width": width,
+        "image_height": height,
+        "mime_type": mime_type,
+        "original_filename": original_filename,
+        "original_extension": extension,
+        "exif_make": exif_make,
+        "exif_model": exif_model,
+        "exif_datetime": exif_datetime,
+        "exif_software": exif_software,
+        "exif_orientation": exif_orientation,
+        "exif_x_resolution": exif_x_resolution,
+        "exif_y_resolution": exif_y_resolution,
+        "exif_resolution_unit": exif_resolution_unit,
+        "color_mode": color_mode,
+        "bit_depth": bit_depth,
+        "has_alpha": has_alpha,
+        "compression_type": compression_type,
+        "compression_quality": compression_quality,
+        "raw_exif_data": json.dumps(raw_exif_data) if raw_exif_data else None,
+    }
 
-
-# =============================================================================
-# HTR SERVICE CLASS
-# =============================================================================
 
 class HTRService:
-    """
-    High-level service orchestrating the complete HTR pipeline.
-
-    Pipeline steps:
-    1. Load image → 2. Preprocess (external API) → 3. Detect regions + lines (RF-DETR)
-    → 4. Recognize lines (TrOCR) → 5. Language detection → 6. Visualize
-    → 7. Store to MinIO → 8. Persist to PostgreSQL
-    """
-
-    def __init__(
-        self,
-        language: str,
-        device: Optional[str] = None,
-        mode: str = "Balanced"
-    ):
-        self.language = language
-        self.device = device
+    """High-level HTR service orchestrator."""
+    
+    def __init__(self, language: str, device: Optional[str] = None, mode: str = "Balanced"):
+        self.language = language.lower()
         self.mode = mode
-
-        self.processor = HTRStandaloneProcessor(
-            language=language,
-            device=device,
-            mode=mode
-        )
-
+        self.processor = HTRStandaloneProcessor(language, device, mode)
         self.db = AsyncArchXAIDatabaseHandler()
         self.storage = MinIOStorageHandler()
-        self._inference_lock = asyncio.Lock()
-
-        self.langdetect_url = os.getenv(
-            "LANGDETECT_ENDPOINT",
-            "http://langdetect-archxai/detectlanguage"
-        )
-
-        self._http_client: Optional[httpx.AsyncClient] = None
-
-        logger.info(
-            f"HTR Service initialized | Language: {language} | Mode: {mode} | "
-            f"Preprocessing: {PREPROCESSING_ENABLED} ({PREPROCESSING_METHOD})"
-        )
+        self.lock = asyncio.Lock()
+        self.http: Optional[httpx.AsyncClient] = None
+        
+        self.langdetect_url = os.getenv('LANGDETECT_ENDPOINT', 'http://langdetect-archxai/detectlanguage')
+        self.preprocess_url = os.getenv('PREPROCESS_URL', 'http://image-enhance-archxai/preprocess')
+        self.preprocessing_method = os.getenv('PREPROCESSING_METHOD', 'auto')
+        
+        logger.info(f"HTRService initialized for language '{language}', mode '{mode}'")
 
     async def start(self) -> None:
-        """Initialize async resources and connections."""
-        try:
-            await self.db.connect()
-            self.storage.ensure_bucket()
-
-            self._http_client = httpx.AsyncClient(
-                timeout=10.0,
-                limits=httpx.Limits(max_keepalive_connections=5, max_connections=10)
-            )
-
-            orphans = await self.db.purge_orphaned_documents()
-            if orphans > 0:
-                logger.info(f"Cleanup: Removed {orphans} orphaned documents.")
-
-            logger.info("HTR Service started")
-
-        except Exception as e:
-            logger.error(f"Failed to start HTR Service: {e}")
-            raise HTRCoreError(f"Service initialization failed: {e}")
+        """Initialize connections and resources."""
+        await self.db.connect()
+        self.storage.ensure_bucket()
+        self.http = httpx.AsyncClient(timeout=60.0)
+        logger.info("HTR service started")
 
     async def stop(self) -> None:
-        """Clean up async resources and connections."""
-        if self.db.is_available:
-            await self.db.disconnect()
-
-        if self._http_client:
-            await self._http_client.aclose()
-
-        logger.info("HTR Service stopped.")
-
-    async def _detect_language(self, text: str) -> Dict[str, float]:
-        """Detect language of recognized text using external service."""
-        if not text or not text.strip():
-            return {}
-
-        try:
-            response = await self._http_client.post(
-                self.langdetect_url,
-                json={"text": text},
-                headers={"Content-Type": "application/json"}
-            )
-            response.raise_for_status()
-            detections = response.json()
-
-            if isinstance(detections, dict):
-                return detections
-            elif isinstance(detections, list):
-                return {
-                    item.get("language_code", "unknown"): item.get("confidence", 0.0)
-                    for item in detections
-                }
-            return {}
-
-        except Exception as e:
-            logger.error(f"Language detection failed: {e}")
-            return {}
-
-    def _get_image_metadata(self, image_input: Union[str, Path, bytes, Image.Image]) -> Dict[str, Any]:
-        """Extract metadata from image input."""
-        metadata = {}
-
-        try:
-            if isinstance(image_input, Image.Image):
-                img = image_input
-            elif isinstance(image_input, (str, Path)):
-                img = Image.open(image_input)
-            elif isinstance(image_input, bytes):
-                img = Image.open(io.BytesIO(image_input))
-            else:
-                return metadata
-
-            metadata["width"] = img.width
-            metadata["height"] = img.height
-            metadata["format"] = img.format or "UNKNOWN"
-
-        except Exception as e:
-            logger.warning(f"Failed to extract image metadata: {e}")
-
-        return metadata
+        """Cleanup resources."""
+        if self.http:
+            await self.http.aclose()
+            self.http = None
+        await self.db.disconnect()
+        await self.processor.close()
+        logger.info("HTR service stopped")
 
     @staticmethod
     def calculate_sha256(data: bytes) -> str:
-        """Calculate SHA256 hash of data."""
         return hashlib.sha256(data).hexdigest()
+
+    async def _preprocess(self, img: Image.Image) -> Tuple[Image.Image, str]:
+        """Preprocess image using external image-enhance service."""
+        if not self.http:
+            return img, "none"
+            
+        try:
+            buffer = io.BytesIO()
+            img.save(buffer, format='JPEG', quality=95)
+            image_bytes = buffer.getvalue()
+            image_b64 = base64.b64encode(image_bytes).decode()
+            
+            response = await self.http.post(
+                self.preprocess_url,
+                json={"image_base64": image_b64, "method": self.preprocessing_method},
+                timeout=30.0
+            )
+            response.raise_for_status()
+            
+            result = response.json()
+            method_used = result.get("method_used", "auto")
+            preprocessed_b64 = result.get("preprocessed_base64", image_b64)
+            preprocessed_bytes = base64.b64decode(preprocessed_b64)
+            preprocessed_img = Image.open(io.BytesIO(preprocessed_bytes))
+            
+            logger.info(f"Preprocessed image using method: {method_used}")
+            return preprocessed_img, method_used
+            
+        except Exception as e:
+            logger.warning(f"Preprocessing failed: {e}, using original image")
+            return img, "none"
+
+    async def _detect(self, text: str) -> Dict[str, float]:
+        """
+        Detect language of transcribed text via langdetect service.
+        
+        Returns:
+            Dict of {lang_code: confidence} sorted by confidence descending.
+            Example: {"fi": 0.88, "en": 0.08, "sv": 0.03}
+        """
+        if not self.http or not text or not text.strip():
+            logger.debug("Skipping language detection: empty text or no HTTP client")
+            return {}
+        
+        try:
+            logger.info(f"Calling langdetect service at {self.langdetect_url}")
+            
+            response = await self.http.post(
+                self.langdetect_url,
+                json={"text": text[:10000]},  # Limit text length
+                timeout=30.0
+            )
+            response.raise_for_status()
+            result = response.json()
+            
+            # Validate response format
+            if not isinstance(result, dict):
+                logger.warning(f"Language detection returned non-dict: {type(result)}")
+                return {}
+            
+            # Filter to only valid language codes with numeric confidence
+            detections = {}
+            for lang_code, confidence in result.items():
+                if not isinstance(lang_code, str) or not lang_code.isalpha() or len(lang_code) > 10:
+                    continue
+                if not isinstance(confidence, (int, float)):
+                    continue
+                conf = float(confidence)
+                if 0 <= conf <= 1:
+                    detections[lang_code] = conf
+            
+            # Sort by confidence (descending) - highest confidence first
+            detections = dict(sorted(detections.items(), key=lambda x: x[1], reverse=True))
+            
+            if not detections:
+                logger.warning("No valid language detections found in response")
+                return {}
+            
+            logger.info(f"Detected languages: {detections}")
+            return detections
+            
+        except httpx.TimeoutException:
+            logger.warning(f"Language detection timed out after 30s")
+            return {}
+        except httpx.HTTPStatusError as e:
+            logger.warning(f"Language detection HTTP error: {e.response.status_code}")
+            return {}
+        except Exception as e:
+            logger.warning(f"Language detection failed: {e}")
+            return {}
 
     async def process_image(
         self,
         image_input: Union[str, Path, bytes, Image.Image],
         doc_type: str = "Historical_Manuscript",
         alternative: bool = False,
-        merge_lines: bool = True
+        merge_lines: bool = True,
+        rerun: bool = False,
+        original_filename: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Process a document image through the complete HTR pipeline.
-
-        Pipeline steps:
-        1. Load image → 2. Preprocess (external API) → 3. Detect regions + lines (RF-DETR)
-        → 4. Recognize lines (TrOCR) → 5. Language detection → 6. Visualize
-        → 7. Store images in MinIO → 8. Persist results to PostgreSQL
-        """
-        async with self._inference_lock:
-            return await self._process_image_internal(
-                image_input=image_input,
-                doc_type=doc_type,
-                alternative=alternative,
-                merge_lines=merge_lines
-            )
-
-    async def _process_image_internal(
-        self,
-        image_input: Union[str, Path, bytes, Image.Image],
-        doc_type: str,
-        alternative: bool,
-        merge_lines: bool
-    ) -> Dict[str, Any]:
-        """Internal image processing implementation. See process_image() for docs."""
-        doc_id = None
-        pic_id = None
-        text_id = None
-
+        """Process a single image through the HTR pipeline."""
+        import time
+        start_time = time.time()
+        
         try:
-            # Step 1: Load image
-            img, file_hash = self._prepare_input(image_input)
-            img_metadata = self._get_image_metadata(img)
-
-            if DEBUG_MODE:
-                logger.info(f"Image metadata: {img_metadata}")
-
-            # Step 2: Preprocessing via external API
-            preprocessing_method_used = None
-            img_to_process = img
-
-            if PREPROCESSING_ENABLED:
-                img_to_process, preprocessing_method_used = _preprocess_image_api(img)
-
-                if DEBUG_MODE and preprocessing_method_used:
-                    arr = np.array(img_to_process)
-                    logger.info(
-                        f"Preprocessed - size: {img_to_process.size}, "
-                        f"min: {arr.min()}, max: {arr.max()}, mean: {arr.mean():.2f}"
-                    )
-
-            # Step 3: Initialize document in DB
-            await self.db.update_status(None, "Processing", stage="DatabaseInit")
-
+            # Load image
+            if isinstance(image_input, (str, Path)):
+                path = Path(image_input)
+                if original_filename is None:
+                    original_filename = path.name
+                img = Image.open(path).convert("RGB")
+            elif isinstance(image_input, bytes):
+                img = Image.open(io.BytesIO(image_input)).convert("RGB")
+            elif isinstance(image_input, Image.Image):
+                img = image_input.convert("RGB")
+            else:
+                raise ValueError(f"Unsupported image input type: {type(image_input)}")
+            
+            # Calculate hash
+            buffer = io.BytesIO()
+            img.save(buffer, format='JPEG', quality=95)
+            image_bytes = buffer.getvalue()
+            file_hash = self.calculate_sha256(image_bytes)
+            
+            # Check cache
+            if not rerun and not alternative:
+                existing_text = await self.db.get_transcription(file_hash)
+                if existing_text:
+                    logger.info(f"Cache hit for {file_hash}")
+                    return {
+                        "status": "cached",
+                        "text": existing_text,
+                        "hash": file_hash,
+                        "confidence": None,
+                        "cached": True
+                    }
+            
+            # Upload to MinIO
+            storage_key = self.storage.upload_image(image_bytes, file_hash)
+            
+            # Clear existing data if rerun
+            if rerun:
+                await self.db.clear_image_data(file_hash)
+            
+            # Extract FULL metadata BEFORE preprocessing
+            metadata = extract_metadata_from_image(img, image_bytes, original_filename)
+            
+            # Preprocess image
+            preprocessed_img, preprocess_method = await self._preprocess(img)
+            
+            # Add preprocessing info to metadata
+            metadata["preprocessing_method"] = preprocess_method
+            preprocessed_storage_key = None
+            
+            if preprocess_method != "none":
+                metadata["preprocessed_at"] = datetime.now(timezone.utc)
+                metadata["preprocessing_version"] = "1.0"
+                preprocessed_buffer = io.BytesIO()
+                preprocessed_img.save(preprocessed_buffer, format='JPEG', quality=95)
+                preprocessed_bytes = preprocessed_buffer.getvalue()
+                preprocessed_storage_key = self.storage.upload_image(preprocessed_bytes, f"{file_hash}_preprocessed")
+                metadata["preprocessed_image_path"] = preprocessed_storage_key
+            else:
+                metadata["preprocessed_image_path"] = None
+            
+            # Initialize document with FULL metadata
             doc_id, pic_id = await self.db.initialize_document(
                 doc_type=doc_type,
-                storage_key=f"original/{file_hash}.png",
+                storage_key=f'original/{file_hash}.jpg',
                 file_hash=file_hash,
-                archive_origin="htr-core",
+                archive_origin='htr-core',
                 collection_type=doc_type,
-                file_size_bytes=None,
-                image_width=img.width,
-                image_height=img.height,
-                mime_type="image/png",
+                metadata=metadata,
                 force_new_picture=alternative
             )
-
-            if DEBUG_MODE:
-                logger.info(f"Initialized doc={doc_id}, pic={pic_id}")
-
-            # Step 4: HTR Inference — returns (lines, avg_conf, timing_dict)
-            #         timing_dict contains 'regions' (region count) and 'lines' (line count)
-            logger.info(f"Processing image | Hash: {file_hash[:16]}... | Mode: {self.mode}")
-
-            lines, avg_conf, timing_info = self.processor.process(
-                img_to_process,
-                merge_lines=merge_lines
-            )
-
-            # Step 5: Build full text from recognized lines
-            full_text = "\n".join([line.text for line in lines if line.text.strip()])
-
-            # Step 6: Language detection
-            detected_languages = await self._detect_language(full_text)
-            detected_language_code = (
-                max(detected_languages, key=detected_languages.get)
-                if detected_languages else None
-            )
-
-            # Step 7: Generate visualization (regions drawn from timing_info via
-            # segmenter directly if needed; currently draws lines only)
-            vis_img = self.processor.generate_visualization(img, lines)
-
-            # Step 8: MinIO storage
-            storage_key = None
-            try:
-                storage_key = self.storage.upload_image(img, file_hash)
-                logger.info(f"Original image stored: {storage_key}")
-            except Exception as e:
-                logger.error(f"Original image upload failed: {e}")
-
-            preprocessed_storage_key = None
-            if preprocessing_method_used:
-                try:
-                    preprocessed_hash = f"{file_hash}_preprocessed"
-                    preprocessed_storage_key = self.storage.upload_image(img_to_process, preprocessed_hash)
-                    logger.info(f"Preprocessed image stored: {preprocessed_storage_key}")
-                except Exception as e:
-                    logger.error(f"Preprocessed image upload failed: {e}")
-
-            boxed_storage_key = None
-            try:
-                boxed_hash = f"{file_hash}_boxed"
-                boxed_storage_key = self.storage.upload_image(vis_img, boxed_hash)
-                logger.info(f"Visualization stored: {boxed_storage_key}")
-            except Exception as e:
-                logger.error(f"Visualization upload failed: {e}")
-
-            if boxed_storage_key and pic_id:
-                await self.db.update_boxed_image_path(pic_id, boxed_storage_key)
-
-            # Step 9: Persist to PostgreSQL
-            try:
-                await self.db.update_status(doc_id, "Processing", stage="Persistence")
-
-                model_meta = self.processor.get_model_metadata()
-                model_version = model_meta.get("model_id", "unknown")[:200]
-
-                text_id = await self.db.save_htr_results(
-                    doc_id=doc_id,
-                    pic_id=pic_id,
-                    lines=lines,
-                    user_chosen_language=self.language.lower(),
-                    detected_language_code=detected_language_code,
-                    model_ver=model_version,
-                    confidence_score=avg_conf,
-                    model_details=model_meta,
-                    text_origin="HTR",
-                    inference_mode=self.mode
+            
+            # Run HTR inference (CORRECT: unpack 3 values as metrics, not lang_detections)
+            async with self.lock:
+                lines, confidence, metrics = await self.processor.process_async(
+                    preprocessed_img if preprocess_method != "none" else img,
+                    merge_lines=merge_lines
                 )
-
-                if detected_languages:
-                    await self.db.save_detected_languages(text_id, detected_languages)
-
-                await self.db.update_status(doc_id, "Completed", stage="Finished", text_id=text_id)
-                logger.info(f"HTR: Persistence complete for doc {doc_id}, text_id={text_id}")
-
-            except Exception as e:
-                logger.error(f"Persistence failed: {e}")
-                if doc_id and self.db.is_available:
-                    await self.db.update_status(doc_id, "Failed", stage="Persistence", error=str(e))
-                raise
-
-            # Step 10: Build response
-            regions_count = timing_info.get("regions", 0)
-
-            metrics = {
-                "total_time_sec": timing_info.get("total_time", 0),
-                "detection_time_sec": timing_info.get("det_time", 0),
-                "recognition_time_sec": timing_info.get("rec_time", 0),
-                "regions_detected": regions_count,
-                "lines_detected": len(lines),
-                "lines_with_text": len([l for l in lines if l.text.strip()]),
-                "detections": timing_info.get("detections", 0),
-            }
-
-            # Diagnostic summary
-            if DEBUG_MODE:
-                logger.info("=" * 60)
-                logger.info("PROCESSING SUMMARY")
-                logger.info(f"  Status: {'SUCCESS' if text_id else 'FAILED'}")
-                logger.info(f"  Doc ID: {doc_id} | Picture ID: {pic_id} | Text ID: {text_id}")
-                logger.info(f"  Regions: {regions_count} | Lines: {len(lines)}")
-                logger.info(f"  Avg confidence: {avg_conf:.4f}")
-                logger.info(f"  Storage key: {storage_key}")
-                logger.info(f"  Boxed image storage key: {boxed_storage_key}")
-                logger.info("=" * 60)
-
-            return {
-                "status": "success" if text_id else "failed",
+            
+            # Get model metadata
+            model_metadata = self.processor.get_model_metadata()
+            
+            # Build full text from recognized lines
+            full_text = "\n".join(line.text for line in lines if hasattr(line, 'text'))
+            
+            # Detect language via external service (CORRECT: always call _detect for new processing)
+            lang_detections = await self._detect(full_text)
+            
+            # Extract primary detected language (highest confidence)
+            detected_lang = None
+            if lang_detections:
+                detected_lang = max(lang_detections.items(), key=lambda x: x[1])[0]
+            
+            logger.info(
+                f"Language detection complete: detected={detected_lang}, "
+                f"confidences={lang_detections}"
+            )
+            
+            # Save HTR results
+            text_id = await self.db.save_htr_results(
+                doc_id=doc_id,
+                pic_id=pic_id,
+                lines=lines,
+                user_chosen_language=self.language,
+                detected_language_code=detected_lang,
+                model_ver=model_metadata.get("repo_id", "unknown"),
+                confidence_score=confidence,
+                model_details=model_metadata,
+                text_origin="HTR",
+                inference_mode=self.mode
+            )
+            
+            # Save detected languages to Text_Language_Detections table
+            if lang_detections:
+                await self.db.save_detected_languages(text_id, lang_detections)
+                logger.info(f"Saved {len(lang_detections)} language detections for text_id={text_id}")
+            
+            # Generate and upload visualization
+            boxed_img = self.processor.generate_visualization(
+                preprocessed_img if preprocess_method != "none" else img,
+                lines
+            )
+            boxed_key = self.storage.upload_boxed_image(boxed_img, file_hash)
+            await self.db.update_boxed_image_path(pic_id, boxed_key)
+            await self.db.update_status(doc_id, "Completed", "Finished", text_id=text_id)
+            
+            elapsed = (time.time() - start_time) * 1000
+            
+            result = {
+                "status": "success",
                 "text": full_text,
-                "confidence": avg_conf,
+                "confidence": confidence,
                 "hash": file_hash,
                 "storage_key": storage_key,
                 "preprocessed_storage_key": preprocessed_storage_key,
-                "boxed_image_key": boxed_storage_key,
+                "boxed_image_key": boxed_key,
                 "doc_id": doc_id,
                 "text_id": text_id,
-                "regions_detected": regions_count,
-                "lines": [l.model_dump() for l in lines],
-                "metrics": metrics,
-                "model_version": model_version,
+                "regions_detected": len(set(
+                    l.line_segment_id for l in lines
+                    if hasattr(l, 'line_segment_id') and l.line_segment_id
+                )),
+                "lines": [
+                    {
+                        "text": l.text if hasattr(l, 'text') else "",
+                        "confidence": l.confidence if hasattr(l, 'confidence') else 0.0,
+                        "bbox": l.bbox if hasattr(l, 'bbox') else None,
+                        "orientation": l.orientation if hasattr(l, 'orientation') else "upright"
+                    }
+                    for l in lines
+                ],
+                "model_version": model_metadata.get("repo_id"),
                 "language": self.language,
                 "inference_mode": self.mode,
-                "merge_lines": merge_lines,
-                "preprocessing_enabled": PREPROCESSING_ENABLED,
-                "preprocessing_method": preprocessing_method_used,
-                "detected_languages": detected_languages,
-                "detected_language_code": detected_language_code,
-                "image_metadata": img_metadata
+                "preprocessing_enabled": preprocess_method != "none",
+                "preprocessing_method": preprocess_method,
+                "detected_languages": lang_detections,
+                "detected_language_code": detected_lang,
+                "processing_time_ms": elapsed,
+                "image_metadata": metadata
             }
-
+            
+            logger.info(
+                f"Processed {file_hash}: {len(lines)} lines, "
+                f"confidence={confidence:.3f}, time={elapsed:.0f}ms, "
+                f"detected_lang={detected_lang}"
+            )
+            return result
+            
         except Exception as e:
-            logger.exception(f"Processing failed: {e}")
-
-            if doc_id and self.db.is_available:
-                await self.db.update_status(doc_id, "Failed", stage="Processing", error=str(e))
-
-            return {
-                "status": "failed",
-                "error": str(e),
-                "document_id": doc_id,
-                "picture_id": pic_id,
-                "text_id": text_id
-            }
-
-    def _prepare_input(
-        self,
-        input_data: Union[str, Path, bytes, Image.Image]
-    ) -> Tuple[Image.Image, str]:
-        """
-        Prepare image input and calculate SHA256 hash.
-        Returns: Tuple of (PIL Image, SHA256 hash)
-        """
-        hash_func = self.calculate_sha256
-
-        if isinstance(input_data, Image.Image):
-            img = ImageOps.exif_transpose(input_data).convert("RGB")
-            buf = io.BytesIO()
-            img.save(buf, format='JPEG')
-
-            if DEBUG_MODE:
-                arr = np.array(img)
-                logger.info(
-                    f"Input image - size: {img.size}, "
-                    f"min: {arr.min()}, max: {arr.max()}, mean: {arr.mean():.2f}"
-                )
-
-            return img, hash_func(buf.getvalue())
-
-        if isinstance(input_data, bytes):
-            img = Image.open(io.BytesIO(input_data))
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            return img, hash_func(input_data)
-
-        path = Path(input_data)
-        if not path.exists():
-            raise FileNotFoundError(f"Input file not found: {path}")
-
-        with open(path, "rb") as f:
-            file_bytes = f.read()
-
-        img = Image.open(path)
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        return img, hash_func(file_bytes)
+            logger.exception(f"HTR processing failed: {e}")
+            raise HTRCoreError(f"HTR processing failed: {e}") from e
