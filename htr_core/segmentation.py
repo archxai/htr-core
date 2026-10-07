@@ -1,39 +1,33 @@
+# htr_core/segmentation.py
 """
 Document image segmentation for detecting text regions and lines.
-Based on: https://huggingface.co/spaces/Kansallisarkisto/Multicentury-HTR-Demo/blob/main/segment_image.py
+Based on: https://huggingface.co/spaces/Kansallisarkisto/Multicentury-HTR-Demo
 """
+import logging
 import os
-import numpy as np
-import cv2
-from typing import List, Tuple, Optional, Dict, Any
 from collections import defaultdict
+from typing import Dict, List, Optional, Tuple, Any
 
-from shapely.validation import make_valid
+import cv2
+import numpy as np
 from shapely.geometry import Polygon, Point
+from shapely.validation import make_valid
+
 from rfdetr import RFDETRSeg2XLarge
 
-from .processing import preprocess_resize_torch_transform
 from .models import TextRegionCategory, RegionResult, LineResult
+from .processing import preprocess_resize_torch_transform
 from .reading_order import GraphBasedOrdering
 
+logger = logging.getLogger(__name__)
 
-# RF-DETR class IDs for the 2XLarge model
-CLASS_ID_REGION = 1        # text_region (container / column)
-CLASS_ID_LINE_UPRIGHT = 2  # text_line_upright
-CLASS_ID_LINE_UPSIDE_DOWN = 3   # text_line_upside_down
-CLASS_ID_LINE_ROTATED_CW = 4    # text_line_rotated_cw
-CLASS_ID_LINE_ROTATED_CCW = 5   # text_line_rotated_ccw
+# RF-DETR class IDs
+CLASS_ID_REGION = 1
+CLASS_ID_LINE_UPRIGHT = 2
+CLASS_ID_LINE_UPSIDE_DOWN = 3
+CLASS_ID_LINE_ROTATED_CW = 4
+CLASS_ID_LINE_ROTATED_CCW = 5
 
-# Map class_id -> TextRegionCategory
-CLASS_ID_TO_CATEGORY: Dict[int, TextRegionCategory] = {
-    CLASS_ID_REGION: TextRegionCategory.TEXT_REGION,
-    CLASS_ID_LINE_UPRIGHT: TextRegionCategory.TEXT_LINE_UPRIGHT,
-    CLASS_ID_LINE_UPSIDE_DOWN: TextRegionCategory.TEXT_LINE_UPSIDE_DOWN,
-    CLASS_ID_LINE_ROTATED_CW: TextRegionCategory.TEXT_LINE_ROTATED_CW,
-    CLASS_ID_LINE_ROTATED_CCW: TextRegionCategory.TEXT_LINE_ROTATED_CCW,
-}
-
-# Map class_id -> orientation label
 CLASS_ID_TO_ORIENTATION: Dict[int, str] = {
     CLASS_ID_LINE_UPRIGHT: "upright",
     CLASS_ID_LINE_UPSIDE_DOWN: "upside_down",
@@ -41,7 +35,6 @@ CLASS_ID_TO_ORIENTATION: Dict[int, str] = {
     CLASS_ID_LINE_ROTATED_CCW: "rotated_ccw",
 }
 
-# Single shared ordering instance (stateless, re-entrant)
 _ordering = GraphBasedOrdering(text_direction="lr")
 
 
@@ -91,13 +84,9 @@ class SegmentImage:
             )
             if self.device != "cpu":
                 self.model.optimize_for_inference()
-            print("✓ Segmentation model initialised successfully")
+            logger.info("✓ Segmentation model initialised successfully")
         except Exception as e:
             raise RuntimeError(f"Failed to initialise segmentation model: {e}")
-
-    # -------------------------------------------------------------------------
-    # Polygon helpers
-    # -------------------------------------------------------------------------
 
     def validate_polygon(self, polygon: np.ndarray) -> Optional[Polygon]:
         """Test and correct polygon validity using Shapely."""
@@ -111,13 +100,29 @@ class SegmentImage:
                 return None
         return None
 
+    def get_iou(self, poly1_coords: List, poly2_coords: List) -> float:
+        """Calculate Intersection over Union between two polygons."""
+        poly1 = self.validate_polygon(np.array(poly1_coords))
+        poly2 = self.validate_polygon(np.array(poly2_coords))
+        
+        if not poly1 or not poly2:
+            return 0.0
+        
+        if not poly1.intersects(poly2):
+            return 0.0
+        
+        intersection = poly1.intersection(poly2).area
+        union = poly1.union(poly2).area
+        
+        return intersection / union if union > 0 else 0.0
+
     def merge_polygons(
         self,
         polygons: List[np.ndarray],
         polygon_iou: float,
         overlap_threshold: float,
     ) -> Tuple[List[np.ndarray], List[int]]:
-        """Merge overlapping polygons using union-find (connected components)."""
+        """Merge overlapping polygons using union-find algorithm."""
         n = len(polygons)
         if n == 0:
             return [], []
@@ -160,32 +165,32 @@ class SegmentImage:
                 components[find(i)].append(i)
 
         merged_polygons = []
-        polygon_mapping = [-1] * n
-
         for root, indices in components.items():
-            output_idx = len(merged_polygons)
             if len(indices) == 1:
                 merged_polygons.append(polygons[indices[0]])
-                polygon_mapping[indices[0]] = output_idx
             else:
                 merged = validated[indices[0]]
                 for idx in indices[1:]:
                     merged = merged.union(validated[idx])
                 if merged.geom_type == "Polygon":
-                    merged_polygons.append(np.array(merged.exterior.coords).astype(np.int32))
+                    coords = np.array(merged.exterior.coords)
+                    if len(coords) > 3 and np.array_equal(coords[0], coords[-1]):
+                        coords = coords[:-1]
+                    merged_polygons.append(coords.astype(np.int32))
                 elif merged.geom_type in ["MultiPolygon", "GeometryCollection"]:
                     for geom in merged.geoms:
                         if geom.geom_type == "Polygon":
-                            merged_polygons.append(
-                                np.array(geom.exterior.coords).astype(np.int32)
-                            )
-                for idx in indices:
-                    polygon_mapping[idx] = output_idx
+                            coords = np.array(geom.exterior.coords)
+                            if len(coords) > 3 and np.array_equal(coords[0], coords[-1]):
+                                coords = coords[:-1]
+                            merged_polygons.append(coords.astype(np.int32))
 
-        return merged_polygons, polygon_mapping
+        return merged_polygons, []
 
     def calculate_polygon_area(self, vertices: np.ndarray) -> float:
         """Calculate polygon area using the Shoelace formula."""
+        if len(vertices) < 3:
+            return 0.0
         x, y = vertices[:, 0], vertices[:, 1]
         return 0.5 * np.abs(
             np.sum(x[:-1] * y[1:]) - np.sum(y[:-1] * x[1:]) + x[-1] * y[0] - y[-1] * x[0]
@@ -196,29 +201,38 @@ class SegmentImage:
     ) -> Tuple[List[np.ndarray], np.ndarray]:
         """Convert a binary segmentation mask to polygon coordinates."""
         mask_uint8 = mask.astype(np.uint8) * 255 if mask.dtype == bool else mask.astype(np.uint8)
-
+        
         contours, _ = cv2.findContours(mask_uint8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        polygons = [contour.squeeze() for contour in contours if len(contour) >= self.min_polygon_points]
+        
+        polygons = []
+        for contour in contours:
+            pts = contour.squeeze()
+            if pts.ndim == 1:
+                continue
+            if len(pts) >= self.min_polygon_points:
+                polygons.append(pts)
 
         orig_h, orig_w = original_shape[:2]
         mask_h, mask_w = mask.shape[:2]
-        scale_x = orig_w / mask_w
-        scale_y = orig_h / mask_h
+        
+        scale_x = orig_w / mask_w if mask_w > 0 else 1.0
+        scale_y = orig_h / mask_h if mask_h > 0 else 1.0
 
         scaled_polygons = []
         area_percentages = []
         mask_area = mask_h * mask_w
 
         for poly in polygons:
-            area = self.calculate_polygon_area(
-                poly if len(poly.shape) > 1 else poly.reshape(1, -1)
-            )
+            if poly.ndim == 1:
+                poly = poly.reshape(1, -1)
+            
+            area = self.calculate_polygon_area(poly)
             area_percentages.append(area / mask_area if mask_area > 0 else 0)
-            scaled_polygons.append(
-                np.round(poly * np.array([scale_x, scale_y])).astype(int)
-            )
+            
+            scaled = np.round(poly * np.array([scale_x, scale_y])).astype(int)
+            scaled_polygons.append(scaled)
 
-        return scaled_polygons, np.array(area_percentages)
+        return scaled_polygons, np.array(area_percentages) if area_percentages else np.array([])
 
     def process_polygons(
         self,
@@ -227,6 +241,7 @@ class SegmentImage:
         percentage_threshold: float,
         overlap_threshold: float,
         iou_threshold: float,
+        debug_name: str = "polygons"
     ) -> Tuple[List[np.ndarray], List[Tuple[int, int, int, int]]]:
         """Extract polygons from masks, filter by area, and merge."""
         all_polygons, all_area_percentages = [], []
@@ -237,6 +252,9 @@ class SegmentImage:
             )
             all_polygons.extend(polygons)
             all_area_percentages.extend(area_percentages)
+
+        if not all_area_percentages:
+            return [], []
 
         all_area_percentages = np.array(all_area_percentages)
         if len(all_area_percentages) == 0:
@@ -261,29 +279,15 @@ class SegmentImage:
 
         return merged_polygons, merged_max_mins
 
-    # -------------------------------------------------------------------------
-    # Main entry point
-    # -------------------------------------------------------------------------
-
     def get_segmentation(self, image: np.ndarray) -> Optional[Dict[str, Any]]:
         """
         Detect and extract ordered text regions and lines.
-
-        Architecture (mirrors Multicentury-HTR-Demo):
-          Regions  → Text_Segments table  (column / block polygons)
-          Lines    → Text_Lines table     (line polygons, FK → segment)
-
-        Reading order is determined by GraphBasedOrdering applied to:
-          1. All lines globally  (vertical-overlap → same-row → x-order rule)
-          2. All regions globally (same algorithm, ensures correct column ordering)
-
-        This means column 1 and column 2 regions are interleaved correctly
-        based on their y-position, not grouped before ordering.
-
+        
         Returns:
             Dict with:
-              - 'regions': list of region dicts (RF-DETR class_id=1 containers)
-              - 'lines':   list of line dicts with segment_id, segment_coords, bbox
+              - 'regions': list of region dicts
+              - 'lines': list of line dicts with coords, bbox, segment_id
+              - 'img_shape': image dimensions
         """
         image_shape = (image.shape[0], image.shape[1])
         preprocessed_image = preprocess_resize_torch_transform(image, max_size=self.max_size)
@@ -291,20 +295,27 @@ class SegmentImage:
         try:
             detections = self.model.predict(preprocessed_image, threshold=self.confidence_threshold)
         except Exception as e:
-            print(f"Error during segmentation prediction: {e}")
+            logger.error(f"Error during segmentation prediction: {e}")
             return None
 
         # Separate masks by class ID
-        region_mask = detections.mask[detections.class_id == self.class_id_region]
-        line_masks = detections.mask[detections.class_id != self.class_id_region]
+        all_class_ids = detections.class_id
+        all_masks = detections.mask
 
-        # Process text regions (class_id = 1) and lines (class_id != 1)
+        region_mask = all_masks[all_class_ids == self.class_id_region]
+        line_mask_indices = np.where(all_class_ids != self.class_id_region)[0]
+        line_masks = all_masks[line_mask_indices]
+
+        logger.info(f"RF-DETR: {len(region_mask)} region masks, {len(line_masks)} line masks")
+
+        # Process both regions and lines with merging
         merged_region_polygons, merged_region_max_mins = self.process_polygons(
             region_mask,
             image_shape,
             self.region_percentage_threshold,
             self.region_overlap_threshold,
             self.region_iou,
+            "regions"
         )
 
         merged_line_polygons, merged_line_max_mins = self.process_polygons(
@@ -313,165 +324,145 @@ class SegmentImage:
             self.line_percentage_threshold,
             self.line_overlap_threshold,
             self.line_iou,
+            "lines"
         )
 
         if not merged_line_polygons:
-            print("No text lines detected from image.")
+            logger.warning("No text lines detected from image.")
             return None
 
-        # -------------------------------------------------------------------------
-        # Build raw region list (pre-ordering)
-        # -------------------------------------------------------------------------
+        # Build region list with COORDINATE-BASED IDs (not index-based)
+        # Use a hash of coordinates as stable ID
         regions = []
         for i, (poly, bbox) in enumerate(zip(merged_region_polygons, merged_region_max_mins)):
             coords = poly.tolist() if hasattr(poly, "tolist") else poly
-            regions.append(
-                {
-                    "_idx": i,  # original index (before re-numbering)
-                    "category": TextRegionCategory.TEXT_REGION,
-                    "coords": coords,
-                    "bbox": bbox,
-                    "confidence": 1.0,
-                    "line_count": 0,
-                }
-            )
+            # Create a stable ID based on first coordinate
+            coord_hash = f"{coords[0][0]:.0f}_{coords[0][1]:.0f}" if coords else str(i)
+            regions.append({
+                "id": coord_hash,  # Stable ID based on coordinates
+                "coords": coords,
+                "bbox": bbox,
+                "img_shape": image_shape,
+            })
 
-        # -------------------------------------------------------------------------
-        # Build raw line list and assign each line to a parent region
-        # -------------------------------------------------------------------------
-        region_shapely = [self.validate_polygon(np.array(r["coords"])) for r in regions]
-        line_to_region_idx: Dict[int, Optional[int]] = {}
-
-        for i, (poly, bbox) in enumerate(zip(merged_line_polygons, merged_line_max_mins)):
-            center_x = (bbox[0] + bbox[2]) / 2
-            center_y = (bbox[1] + bbox[3]) / 2
-            center_point = Point(center_x, center_y)
-
-            parent_idx = None
-            for ri, region_poly in enumerate(region_shapely):
-                if region_poly and region_poly.contains(center_point):
-                    parent_idx = ri
-                    break
-
-            line_to_region_idx[i] = parent_idx
-
-        # Build the initial line list (unsorted)
+        # Connect each line to a region using IoU
         lines_raw = []
         for i, (poly, bbox) in enumerate(zip(merged_line_polygons, merged_line_max_mins)):
             coords = poly.tolist() if hasattr(poly, "tolist") else poly
-            parent_idx = line_to_region_idx.get(i)
-            parent_reg = regions[parent_idx] if parent_idx is not None else None
+            
+            best_iou = 0
+            best_region_id = regions[0]["id"] if regions else "default"
+            
+            for region in regions:
+                iou = self.get_iou(coords, region["coords"])
+                if iou > best_iou:
+                    best_iou = iou
+                    best_region_id = region["id"]
+            
+            # If no intersection, find closest region
+            if best_iou == 0 and regions:
+                line_poly = self.validate_polygon(np.array(coords))
+                if line_poly:
+                    best_dist = float('inf')
+                    for region in regions:
+                        reg_poly = self.validate_polygon(np.array(region["coords"]))
+                        if reg_poly:
+                            dist = line_poly.distance(reg_poly)
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_region_id = region["id"]
 
-            lines_raw.append(
-                {
-                    "_orig_idx": i,
-                    "_region_idx": parent_idx,  # internal index into regions list
-                    "category": TextRegionCategory.TEXT_LINE_UPRIGHT,
-                    "orientation": "upright",
-                    "coords": coords,
-                    "bbox": bbox,
-                    "segment_coords": parent_reg["coords"] if parent_reg else None,
-                }
-            )
+            lines_raw.append({
+                "polygon": coords,
+                "reg_id": best_region_id,  # Now uses coordinate-based stable ID
+                "bbox": bbox,
+                "orientation": "upright",
+            })
 
-        # -------------------------------------------------------------------------
-        # Step 1: Order REGIONS using GraphBasedOrdering
-        #         This correctly handles multi-column layouts by ordering regions
-        #         on the same horizontal band (row) left-to-right.
-        # -------------------------------------------------------------------------
-        if regions:
-            region_order = _ordering.order([r["bbox"] for r in regions])
-            # Apply the ordering in-place
-            regions = [regions[i] for i in region_order]
+        # Filter to only regions that contain at least one line
+        regions_with_lines = []
+        for region in regions:
+            has_lines = any(ln["reg_id"] == region["id"] for ln in lines_raw)
+            if has_lines:
+                regions_with_lines.append(region)
+        
+        # If no regions with lines, create default full-page region
+        if not regions_with_lines:
+            w, h = image_shape[1], image_shape[0]
+            default_region = {
+                "id": "default",
+                "coords": [[0, 0], [w, 0], [w, h], [0, h]],
+                "bbox": (0, 0, w, h),
+                "img_shape": image_shape,
+            }
+            regions_with_lines.append(default_region)
+            for ln in lines_raw:
+                ln["reg_id"] = "default"
+        
+        logger.info(f"Regions with lines: {len(regions_with_lines)}, Total lines: {len(lines_raw)}")
 
-        # Assign stable reading-order region numbers (1-based)
-        for i, reg in enumerate(regions):
-            reg["region_number"] = i + 1
-
-        # Rebuild region polygon lookup after reordering (region_idx → sorted region)
-        region_shapely_ordered = [
-            self.validate_polygon(np.array(r["coords"])) for r in regions
-        ]
-
-        # Rebuild line→region mapping using the ordered region list
-        # (the parent_idx can shift after region reordering)
-        for line in lines_raw:
-            line_coords = line["coords"]
-            # Re-assign to ordered regions based on polygon centroid
-            x_coords = [pt[0] for pt in line_coords]
-            y_coords = [pt[1] for pt in line_coords]
-            cx = sum(x_coords) / len(x_coords)
-            cy = sum(y_coords) / len(y_coords)
-            center_point = Point(cx, cy)
-
-            parent_idx = None
-            for ri, region_poly in enumerate(region_shapely_ordered):
-                if region_poly and region_poly.contains(center_point):
-                    parent_idx = ri
-                    break
-
-            line["_region_idx"] = parent_idx
-            parent_reg = regions[parent_idx] if parent_idx is not None else None
-            line["segment_coords"] = parent_reg["coords"] if parent_reg else None
-
-        # -------------------------------------------------------------------------
-        # Step 2: Order LINES using GraphBasedOrdering globally
-        #         The algorithm handles multi-column implicitly because lines
-        #         from column 2 that share the same vertical band as lines from
-        #         column 1 will be ordered left-to-right within that band.
-        # -------------------------------------------------------------------------
-        line_order = _ordering.order([ln["bbox"] for ln in lines_raw])
-        lines_raw = [lines_raw[i] for i in line_order]
-
-        # Assign reading-order line numbers (1-based)
-        for i, line in enumerate(lines_raw):
-            line["line_number"] = i + 1
-
-        # -------------------------------------------------------------------------
-        # Step 3: Count lines per region and build output dicts
-        # -------------------------------------------------------------------------
-        for reg in regions:
-            reg["line_count"] = sum(
-                1
-                for ln in lines_raw
-                if ln["_region_idx"] is not None
-                and regions[ln["_region_idx"]]["region_number"] == reg["region_number"]
-            )
-
-        # Build output structures
-        regions_out = []
-        for reg in regions:
-            regions_out.append(
-                {
-                    "region_number": reg["region_number"],
-                    "category": reg["category"],
-                    "coords": reg["coords"],
-                    "bbox": reg["bbox"],
-                    "confidence": reg["confidence"],
-                    "line_count": reg["line_count"],
-                }
-            )
-
-        lines_out = []
-        for ln in lines_raw:
-            parent_idx = ln["_region_idx"]
-            parent_reg = regions[parent_idx] if parent_idx is not None else None
-            segment_id = parent_reg["region_number"] if parent_reg else None
-
-            lines_out.append(
-                {
-                    "line_number": ln["line_number"],
-                    "category": ln["category"],
-                    "orientation": ln["orientation"],
-                    "coords": ln["coords"],
+        # Order lines within each region and order regions
+        region_max_mins = []
+        for region in regions_with_lines:
+            line_max_mins = [ln["bbox"] for ln in lines_raw if ln["reg_id"] == region["id"]]
+            if line_max_mins:
+                region_max_mins.append(region["bbox"])
+            else:
+                region_max_mins.append(None)
+        
+        # Order regions
+        valid_region_indices = [i for i, m in enumerate(region_max_mins) if m is not None]
+        if valid_region_indices:
+            ordered_indices = _ordering.order([regions_with_lines[i]["bbox"] for i in valid_region_indices])
+            regions_with_lines = [regions_with_lines[valid_region_indices[i]] for i in ordered_indices]
+        
+        # Build output - use coordinate-based IDs that won't change
+        all_lines = []
+        line_number = 1
+        
+        for reg in regions_with_lines:
+            # Get all lines for this region using stable ID
+            lines_in_region = [ln for ln in lines_raw if ln["reg_id"] == reg["id"]]
+            
+            # Order lines within region by y-coordinate (top to bottom)
+            if lines_in_region:
+                lines_in_region = sorted(lines_in_region, key=lambda x: x["bbox"][1])
+            
+            for ln in lines_in_region:
+                polygon = ln.get("polygon", [])
+                if not polygon:
+                    polygon = [[0, 0], [1, 0], [1, 1], [0, 1]]
+                
+                all_lines.append({
+                    "line_number": line_number,
+                    "coords": polygon,
                     "bbox": ln["bbox"],
-                    "segment_id": segment_id,  # FK to Text_Segments
-                    "segment_coords": ln["segment_coords"],  # parent region polygon
-                    "polygon": ln["coords"],  # line polygon (alias for LineResult.polygon)
-                }
-            )
+                    "segment_id": reg["id"],  # Use stable coordinate-based ID
+                    "segment_coords": reg["coords"],
+                    "orientation": ln.get("orientation", "upright"),
+                })
+                line_number += 1
+
+        # Build regions output for visualization
+        regions_out = []
+        for reg in regions_with_lines:
+            lines_in_region = [ln for ln in lines_raw if ln["reg_id"] == reg["id"]]
+            if lines_in_region:
+                lines_in_region = sorted(lines_in_region, key=lambda x: x["bbox"][1])
+            
+            regions_out.append({
+                "region_number": len(regions_out) + 1,
+                "region_coords": reg["coords"],
+                "bbox": reg["bbox"],
+                "img_shape": reg["img_shape"],
+                "line_coords": [ln["polygon"] for ln in lines_in_region],
+                "lines": lines_in_region,
+            })
+
+        logger.info(f"Final output: {len(all_lines)} lines in {len(regions_out)} regions")
 
         return {
             "regions": regions_out,
-            "lines": lines_out,
+            "lines": all_lines,
+            "img_shape": image_shape,
         }

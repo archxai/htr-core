@@ -397,10 +397,12 @@ class HTRService:
                 logger.info(f"Saved {len(lang_detections)} language detections for text_id={text_id}")
             
             # Generate and upload visualization
+            segments = metrics.get('segments', [])
             boxed_img = self.processor.generate_visualization(
                 preprocessed_img if preprocess_method != "none" else img,
-                lines
-            )
+                lines,
+                segments
+)
             boxed_key = self.storage.upload_boxed_image(boxed_img, file_hash)
             await self.db.update_boxed_image_path(pic_id, boxed_key)
             await self.db.update_status(doc_id, "Completed", "Finished", text_id=text_id)
@@ -418,8 +420,8 @@ class HTRService:
                 "doc_id": doc_id,
                 "text_id": text_id,
                 "regions_detected": len(set(
-                    l.line_segment_id for l in lines
-                    if hasattr(l, 'line_segment_id') and l.line_segment_id
+                    l.region_id for l in lines
+                    if hasattr(l, 'region_id') and l.region_id
                 )),
                 "lines": [
                     {

@@ -1,16 +1,25 @@
 # htr_core/core.py
 from __future__ import annotations
-import os, time
+
+import os
+import time
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
-import cv2, numpy as np, torch
-from PIL import Image
+
+import cv2
+import numpy as np
+import torch
 from huggingface_hub import hf_hub_download
+from PIL import Image
+
 from .config import DEFAULT_DETECTION_FILENAME, DEFAULT_DETECTION_REPO_ID, get_language_config
 from .models import LineResult
 from .processing import crop_line_with_polygon
-from .recognition_backends import create_backend
+from .recognition_backends import RecognitionResult, create_backend
 from .segmentation import SegmentImage
+import logging
+
+logger = logging.getLogger(__name__)
 
 _DET: Dict[str, Any] = {}
 _LOCK = Lock()
@@ -47,15 +56,7 @@ class HTRStandaloneProcessor:
             return _DET[key]
     
     async def process_async(self, image: Image.Image, merge_lines=True) -> Tuple[List[LineResult], float, Dict[str, Any]]:
-        """
-        Process image through HTR pipeline.
-        
-        Returns:
-            Tuple of (lines, avg_confidence, metrics_dict)
-            - lines: List of LineResult objects
-            - avg_confidence: Average recognition confidence
-            - metrics_dict: Performance metrics (total_time, det_time, rec_time, detections, final_lines)
-        """
+        """Process image through HTR pipeline."""
         start = time.perf_counter()
         arr = np.asarray(image.convert('RGB'))
         
@@ -64,42 +65,109 @@ class HTRStandaloneProcessor:
         seg_result = self.segmenter.get_segmentation(arr)
         d1 = time.perf_counter()
         
-        # Extract the lines list properly
         if seg_result is None:
             return [], 0.0, {
-                'total_time': 0,
-                'det_time': 0,
-                'rec_time': 0,
-                'detections': 0,
-                'final_lines': 0
+                'total_time': 0, 'det_time': 0, 'rec_time': 0,
+                'detections': 0, 'final_lines': 0,
+                'segments': [], 'img_shape': None,
             }
         
         lines_data = seg_result.get('lines', [])
+        segments_data = seg_result.get('regions', [])
+        img_shape = seg_result.get('img_shape', (arr.shape[0], arr.shape[1]))
+        
+        logger.info(f"Segmentation found {len(lines_data)} lines, image shape: {img_shape}")
         
         # Crop line regions from image
         crops = []
         valid_lines = []
-        for row in lines_data:
-            crop = crop_line_with_polygon(arr, row['coords'])
-            if crop is not None:
+        crop_failures = 0
+        
+        for idx, row in enumerate(lines_data):
+            coords = row.get('coords')
+            
+            # Validate coordinates
+            if coords is None:
+                logger.debug(f"Line {idx}: coords is None")
+                crop_failures += 1
+                continue
+            
+            if not isinstance(coords, (list, np.ndarray)):
+                logger.debug(f"Line {idx}: coords is not a list/array, got {type(coords)}")
+                crop_failures += 1
+                continue
+            
+            if len(coords) < 3:
+                logger.debug(f"Line {idx}: coords has < 3 points: {len(coords)}")
+                crop_failures += 1
+                continue
+            
+            # Try to crop
+            crop = crop_line_with_polygon(arr, coords)
+            if crop is not None and crop.size > 0:
                 crops.append(Image.fromarray(crop))
                 valid_lines.append(row)
+            else:
+                # Debug: log why cropping failed
+                try:
+                    polygon_array = np.array([[int(pt[0]), int(pt[1])] for pt in coords], dtype=np.int32)
+                    x, y, w, h = cv2.boundingRect(polygon_array)
+                    logger.debug(
+                        f"Line {idx}: crop failed - bbox=({x},{y},{w},{h}), "
+                        f"img_shape={arr.shape}, coords_sample={coords[:2]}"
+                    )
+                except Exception as e:
+                    logger.debug(f"Line {idx}: crop failed - coords error: {e}")
+                crop_failures += 1
+        
+        logger.info(
+            f"Cropping results: {len(crops)} successful, {crop_failures} failed, "
+            f"out of {len(lines_data)} detected lines"
+        )
+        
+        if not crops:
+            logger.warning("No valid crops generated from detected lines")
+            return [], 0.0, {
+                'total_time': time.perf_counter() - start,
+                'det_time': d1 - d0,
+                'rec_time': 0,
+                'detections': len(lines_data),
+                'final_lines': 0,
+                'crops_processed': 0,
+                'avg_confidence': 0.0,
+                'segments': segments_data,
+                'img_shape': img_shape,
+            }
         
         # Time recognition
         r0 = time.perf_counter()
         recognized = await self.recognizer.recognize_batch(crops)
         r1 = time.perf_counter()
         
-        # Build line results
+        logger.info(f"Recognition results: {len(recognized)} items for {len(crops)} crops")
+        
+        # Build line results - properly handle RecognitionResult
         lines = []
-        for row, result in zip(valid_lines, recognized):
-            if result.text:
+        for idx, (row, result) in enumerate(zip(valid_lines, recognized)):
+            # Handle both RecognitionResult and tuple formats
+            if isinstance(result, RecognitionResult):
+                text = result.text or ""
+                confidence = result.confidence or 0.0
+            elif isinstance(result, tuple):
+                text = result[0] or ""
+                confidence = float(result[1]) if len(result) > 1 else 0.0
+            else:
+                text = str(result) if result else ""
+                confidence = 0.0
+            
+            # Only add if there's actual text
+            if text and text.strip():
                 lines.append(LineResult(
                     line_number=len(lines) + 1,
-                    text=result.text,
+                    text=text.strip(),
                     bbox=tuple(row['bbox']),
                     detection_confidence=float(row.get('confidence', 1)),
-                    recognition_confidence=result.confidence,
+                    recognition_confidence=confidence,
                     region_id=str(row.get('segment_id', '0')),
                     polygon=row.get('coords'),
                     orientation=row.get('orientation', 'upright'),
@@ -107,29 +175,62 @@ class HTRStandaloneProcessor:
                     region_polygon=row.get('segment_coords'),
                 ))
         
+        logger.info(f"Built {len(lines)} LineResult objects with non-empty text")
+        
         avg = float(np.mean([x.recognition_confidence for x in lines])) if lines else 0.0
         
         metrics = {
-            'total_time': r1 - start,
+            'total_time': time.perf_counter() - start,
             'det_time': d1 - d0,
             'rec_time': r1 - r0,
             'detections': len(lines_data),
             'final_lines': len(lines),
             'crops_processed': len(crops),
             'avg_confidence': avg,
+            'segments': segments_data,
+            'img_shape': img_shape,
         }
         
         return lines, avg, metrics
     
-    def generate_visualization(self, image, lines):
+    def generate_visualization(self, image, lines, segments=None):
+        """Generate visualization with detected regions and lines."""
         canvas = cv2.cvtColor(np.array(image.convert('RGB')), cv2.COLOR_RGB2BGR)
+        
+        # Draw regions first
+        if segments:
+            overlay = canvas.copy()
+            region_color = (144, 238, 144)  # Light green
+            region_outline = (0, 128, 0)    # Dark green
+            
+            for seg in segments:
+                coords = seg.get('region_coords', seg.get('coords', []))
+                if coords and len(coords) >= 3:
+                    pts = np.asarray(coords, dtype=np.int32)
+                    cv2.fillPoly(overlay, [pts], region_color)
+            
+            cv2.addWeighted(overlay, 0.3, canvas, 0.7, 0, canvas)
+            
+            for seg in segments:
+                coords = seg.get('region_coords', seg.get('coords', []))
+                if coords and len(coords) >= 3:
+                    pts = np.asarray(coords, dtype=np.int32)
+                    cv2.polylines(canvas, [pts], True, region_outline, 2, cv2.LINE_AA)
+                    x, y = pts[0]
+                    cv2.putText(canvas, f"R{seg.get('region_number', '?')}", 
+                               (x + 5, y + 20), cv2.FONT_HERSHEY_SIMPLEX, 
+                               0.7, region_outline, 2)
+        
+        # Draw lines
+        line_color = (0, 165, 255)  # Orange
         for line in lines:
             pts = np.asarray(line.polygon or [], dtype=np.int32)
             if len(pts) >= 3:
-                cv2.polylines(canvas, [pts], True, (0, 165, 255), 2, cv2.LINE_AA)
+                cv2.polylines(canvas, [pts], True, line_color, 2, cv2.LINE_AA)
             else:
                 x1, y1, x2, y2 = line.bbox
-                cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 165, 255), 2)
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), line_color, 2)
+        
         return Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
     
     def get_model_metadata(self):
