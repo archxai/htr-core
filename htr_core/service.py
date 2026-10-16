@@ -343,7 +343,7 @@ class HTRService:
             # Initialize document with FULL metadata
             doc_id, pic_id = await self.db.initialize_document(
                 doc_type=doc_type,
-                storage_key=f'original/{file_hash}.jpg',
+                storage_key=f'{file_hash}.jpg',
                 file_hash=file_hash,
                 archive_origin='htr-core',
                 collection_type=doc_type,
