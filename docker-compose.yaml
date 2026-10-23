@@ -14,6 +14,22 @@ services:
     command: ["python","api.py"]
     depends_on:
       cyrillic-recognition-api: {condition: service_healthy}
+
+  htr-ui:
+    image: archxai/htr-core:latest
+    container_name: htr-ui
+    build: {context: ., dockerfile: Dockerfile}
+    ports: ["7860:7860"]
+    environment:
+      API_BASE_URL: http://htr-api:8081
+      CYRILLIC_API_URL: http://cyrillic-recognition-api:8091
+    volumes:
+      - ./UI:/app/UI
+    networks: [archxai-internal]
+    depends_on:
+      - htr-api
+    command: ["python", "-m", "gradio", "UI/ui.py"]
+
   htr-cli:
     image: archxai/htr-core:latest
     container_name: htr-cli-batch
@@ -48,5 +64,7 @@ services:
     networks:
       - archxai-internal
     restart: unless-stopped
+
 networks:
   archxai-internal: {external: true}
+

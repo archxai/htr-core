@@ -351,7 +351,7 @@ class HTRService:
                 force_new_picture=alternative
             )
             
-            # Run HTR inference (CORRECT: unpack 3 values as metrics, not lang_detections)
+            # Run HTR inference
             async with self.lock:
                 lines, confidence, metrics = await self.processor.process_async(
                     preprocessed_img if preprocess_method != "none" else img,
@@ -360,23 +360,26 @@ class HTRService:
             
             # Get model metadata
             model_metadata = self.processor.get_model_metadata()
+            logger.info(f"Model metadata keys: {model_metadata.keys() if model_metadata else 'None'}")
+            
+            # Get model version - try multiple keys
+            model_version = model_metadata.get("model_id") or model_metadata.get("repo_id") or "unknown"
+            logger.info(f"Model version extracted: {model_version}")
             
             # Build full text from recognized lines
             full_text = "\n".join(line.text for line in lines if hasattr(line, 'text'))
             
-            # Detect language via external service (CORRECT: always call _detect for new processing)
+            # Detect language via external service
             lang_detections = await self._detect(full_text)
             
             # Extract primary detected language (highest confidence)
             detected_lang = None
             if lang_detections:
                 detected_lang = max(lang_detections.items(), key=lambda x: x[1])[0]
-            
             logger.info(
                 f"Language detection complete: detected={detected_lang}, "
                 f"confidences={lang_detections}"
             )
-            
             # Save HTR results
             text_id = await self.db.save_htr_results(
                 doc_id=doc_id,
@@ -384,7 +387,7 @@ class HTRService:
                 lines=lines,
                 user_chosen_language=self.language,
                 detected_language_code=detected_lang,
-                model_ver=model_metadata.get("repo_id", "unknown"),
+                model_ver=model_version,
                 confidence_score=confidence,
                 model_details=model_metadata,
                 text_origin="HTR",
@@ -426,13 +429,13 @@ class HTRService:
                 "lines": [
                     {
                         "text": l.text if hasattr(l, 'text') else "",
-                        "confidence": l.confidence if hasattr(l, 'confidence') else 0.0,
+                        "confidence": l.recognition_confidence if hasattr(l, 'recognition_confidence') else 0.0,
                         "bbox": l.bbox if hasattr(l, 'bbox') else None,
                         "orientation": l.orientation if hasattr(l, 'orientation') else "upright"
                     }
                     for l in lines
                 ],
-                "model_version": model_metadata.get("repo_id"),
+                "model_version": model_version,
                 "language": self.language,
                 "inference_mode": self.mode,
                 "preprocessing_enabled": preprocess_method != "none",

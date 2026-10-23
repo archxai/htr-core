@@ -60,7 +60,7 @@ class HTRProcessResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
     status: str
     text: str = ""
-    confidence: Optional[float] = None  # FIX: Was float=0.0, now Optional to handle cache-hit with None
+    confidence: Optional[float] = None
     hash: str = ""
     storage_key: Optional[str] = None
     preprocessed_storage_key: Optional[str] = None
@@ -78,7 +78,7 @@ class HTRProcessResponse(BaseModel):
     detected_language_code: Optional[str] = None
     processing_time_ms: Optional[float] = None
     image_metadata: Optional[Dict[str, Any]] = None
-    cached: Optional[bool] = None  # FIX: Add cached flag to response
+    cached: Optional[bool] = None
 
 
 class HealthResponse(BaseModel):
@@ -106,7 +106,7 @@ _services_started: Dict[str, bool] = {}
 
 def get_htr_service(
     lang: HTRLanguage = Query(..., description="Language of the text"),
-    mode: str = Query("Balanced", enum=["Fast", "Balanced", "Accurate"], description="Inference confidence mode"),
+    mode: str = Query("Balanced", description="Inference confidence mode"),
 ) -> HTRService:
     """Get or create an HTR service instance."""
     lang_code = lang.value
@@ -203,18 +203,32 @@ async def list_languages():
 @app.post("/process", response_model=HTRProcessResponse, tags=["Processing"])
 async def process_image(
     file: UploadFile = File(..., description="Image file to process"),
-    lang: HTRLanguage = Query(..., description="Language of the text"),
-    mode: str = Query("Balanced", enum=["Fast", "Balanced", "Accurate"], description="Inference confidence mode"),
+    lang: str = Query(..., description="Language of the text"),
+    mode: str = Query("Balanced", description="Inference confidence mode"),
     doc_type: str = Query("Historical_Manuscript", description="Document category for database"),
     rerun: bool = Query(False, description="Force re-process"),
     alternative: bool = Query(False, description="Allow storing new results"),
     merge_lines: bool = Query(True, description="Merge overlapping line detections"),
-    service: HTRService = Depends(get_htr_service),
 ):
     import time
     start_time = time.time()
     
     try:
+        # Validate language
+        lang_code = lang.lower()
+        if lang_code not in LANGUAGE_MAP:
+            raise HTTPException(status_code=400, detail=f"Invalid language: {lang}. Available: {list(LANGUAGE_MAP.keys())}")
+        
+        # Get or create service
+        service_key = f"{lang_code}:{mode}"
+
+        if service_key not in _services:
+            logger.info(f"Creating new HTR service for language '{lang_code}' with mode '{mode}'")
+            _services[service_key] = HTRService(language=lang_code, mode=mode)
+            _services_started[service_key] = False
+
+        service = _services[service_key]
+
         # Validate file type
         if not file.content_type or not file.content_type.startswith('image/'):
             raise HTTPException(status_code=400, detail=f"Invalid file type: {file.content_type}")
@@ -223,10 +237,9 @@ async def process_image(
         if len(image_bytes) == 0:
             raise HTTPException(status_code=400, detail="Empty file received")
         
-        logger.info(f"Processing: file={file.filename}, size={len(image_bytes)} bytes, lang={lang.value}, mode={mode}")
+        logger.info(f"Processing: file={file.filename}, size={len(image_bytes)} bytes, lang={lang_code}, mode={mode}")
         
         # IMPORTANT: Ensure service is started before processing
-        service_key = f"{lang.value}:{mode}"
         if not _services_started.get(service_key, False):
             logger.info(f"Starting service {service_key}")
             await service.start()
@@ -259,7 +272,7 @@ async def process_image(
         return HTRProcessResponse(
             status=result.get("status", "success"),
             text=result.get("text", ""),
-            confidence=result.get("confidence"),  # FIX: Pass None for cache-hit
+            confidence=result.get("confidence"),
             hash=result.get("hash", ""),
             storage_key=result.get("storage_key"),
             preprocessed_storage_key=result.get("preprocessed_storage_key"),
@@ -277,7 +290,7 @@ async def process_image(
             detected_language_code=result.get("detected_language_code"),
             processing_time_ms=result.get("processing_time_ms", elapsed_ms),
             image_metadata=result.get("image_metadata"),
-            cached=result.get("cached", False),  # FIX: Include cached flag
+            cached=result.get("cached", False),
         )
         
     except HTTPException:
