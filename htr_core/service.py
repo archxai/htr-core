@@ -312,9 +312,6 @@ class HTRService:
                         "cached": True
                     }
             
-            # Upload to MinIO
-            storage_key = self.storage.upload_image(image_bytes, file_hash)
-            
             # Clear existing data if rerun
             if rerun:
                 await self.db.clear_image_data(file_hash)
@@ -340,10 +337,13 @@ class HTRService:
             else:
                 metadata["preprocessed_image_path"] = None
             
+            # Upload original to MinIO (AFTER metadata extraction, BEFORE DB)
+            storage_key = self.storage.upload_image(image_bytes, file_hash)
+            
             # Initialize document with FULL metadata
             doc_id, pic_id = await self.db.initialize_document(
                 doc_type=doc_type,
-                storage_key=f'{file_hash}.jpg',
+                storage_key=storage_key,
                 file_hash=file_hash,
                 archive_origin='htr-core',
                 collection_type=doc_type,
@@ -351,7 +351,7 @@ class HTRService:
                 force_new_picture=alternative
             )
             
-            # Run HTR inference (CORRECT: unpack 3 values as metrics, not lang_detections)
+            # Run HTR inference
             async with self.lock:
                 lines, confidence, metrics = await self.processor.process_async(
                     preprocessed_img if preprocess_method != "none" else img,
@@ -364,7 +364,7 @@ class HTRService:
             # Build full text from recognized lines
             full_text = "\n".join(line.text for line in lines if hasattr(line, 'text'))
             
-            # Detect language via external service (CORRECT: always call _detect for new processing)
+            # Detect language via external service
             lang_detections = await self._detect(full_text)
             
             # Extract primary detected language (highest confidence)
@@ -402,7 +402,7 @@ class HTRService:
                 preprocessed_img if preprocess_method != "none" else img,
                 lines,
                 segments
-)
+            )
             boxed_key = self.storage.upload_boxed_image(boxed_img, file_hash)
             await self.db.update_boxed_image_path(pic_id, boxed_key)
             await self.db.update_status(doc_id, "Completed", "Finished", text_id=text_id)
@@ -420,15 +420,17 @@ class HTRService:
                 "doc_id": doc_id,
                 "text_id": text_id,
                 "regions_detected": len(set(
-                    l.region_id for l in lines
-                    if hasattr(l, 'region_id') and l.region_id
+                    l.segment_id for l in lines
+                    if hasattr(l, 'segment_id') and l.segment_id
                 )),
                 "lines": [
                     {
                         "text": l.text if hasattr(l, 'text') else "",
-                        "confidence": l.confidence if hasattr(l, 'confidence') else 0.0,
+                        # FIX: Use recognition_confidence instead of non-existent 'confidence'
+                        "confidence": l.recognition_confidence if hasattr(l, 'recognition_confidence') else 0.0,
                         "bbox": l.bbox if hasattr(l, 'bbox') else None,
-                        "orientation": l.orientation if hasattr(l, 'orientation') else "upright"
+                        "orientation": l.orientation if hasattr(l, 'orientation') else "upright",
+                        "segment_id": l.segment_id if hasattr(l, 'segment_id') else None,
                     }
                     for l in lines
                 ],

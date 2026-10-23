@@ -1,3 +1,4 @@
+# htr_core/config.py
 from __future__ import annotations
 
 import json
@@ -163,6 +164,9 @@ LANGUAGES_FILE = os.getenv(
 
 LANGUAGE_MAP: Dict[str, Dict[str, Any]] = {}
 
+# --- Reverse lookup map: repo_id -> language key ---
+_REPO_TO_LANG: Dict[str, str] = {}
+
 
 def _load_languages() -> Dict[str, Dict[str, Any]]:
     """
@@ -175,6 +179,8 @@ def _load_languages() -> Dict[str, Dict[str, Any]]:
     Returns:
         Normalized dictionary with consistent structure for all entries.
     """
+    global _REPO_TO_LANG
+
     try:
         with open(LANGUAGES_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -186,15 +192,22 @@ def _load_languages() -> Dict[str, Dict[str, Any]]:
                 normalized[lang.lower()] = {
                     "repo": config,
                     "backend": "local-pytorch",
+                    "description": None,
                 }
             else:
                 normalized[lang.lower()] = {
                     "repo": config.get("repo", ""),
                     "backend": config.get("backend", "local-pytorch"),
+                    "description": config.get("description"),
                     "endpoint": config.get("endpoint"),
                     "timeout": config.get("timeout", 180),
+                    "onnx": config.get("onnx", False),
                 }
-        
+                # Build reverse lookup: repo_id -> lang_key
+                repo = config.get("repo", "")
+                if repo:
+                    _REPO_TO_LANG[repo] = lang.lower()
+
         logger.info(f"Loaded {len(normalized)} language configurations from {LANGUAGES_FILE}")
         return normalized
         
@@ -219,6 +232,7 @@ def get_language_config(language: str) -> Dict[str, Any]:
         - backend: 'local-pytorch', 'local-onnx', or 'remote-onnx'
         - endpoint: Optional remote endpoint URL
         - timeout: Optional timeout for remote calls
+        - onnx: Whether this is an ONNX model
         
     Raises:
         ValueError: If language is not found in configuration
@@ -238,6 +252,19 @@ def get_language_config(language: str) -> Dict[str, Any]:
         )
     
     return LANGUAGE_MAP[lang_lower]
+
+
+def get_repo_for_language(language: str) -> str:
+    """Get the repo ID for a given language key."""
+    config = get_language_config(language)
+    return config.get("repo", "")
+
+
+def is_onnx_model(language: str) -> bool:
+    """Check if a language uses an ONNX backend."""
+    config = get_language_config(language)
+    backend = config.get("backend", "")
+    return backend == "local-onnx" or backend == "remote-onnx"
 
 
 # =============================================================================

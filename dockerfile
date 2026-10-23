@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/cache/apt/archives/*
 
 COPY pyproject.toml readme.md ./
-RUN pip install --no-cache-dir --break-system-packages .
+RUN pip install --no-cache-dir --break-system-packages ".[all]"
 
 # Install UI dependencies during build
 COPY UI/requirements.txt ./UI/requirements.txt

@@ -14,3 +14,5 @@ dependencies = [
 ]
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "black", "isort", "mypy", "httpx"]
+ngrok = ["pyngrok>=7.0.0"]
+all = ["pyngrok>=7.0.0"]

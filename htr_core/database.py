@@ -3,6 +3,7 @@
 Async PostgreSQL handler for ArchXAI HTR data persistence.
 """
 
+import json
 import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -133,7 +134,7 @@ class AsyncArchXAIDatabaseHandler:
                             storage_key, existing_pic_id
                         )
                         
-                        # UPDATE existing processing status (NOT INSERT - PK is document_id)
+                        # UPDATE existing processing status
                         await conn.execute(
                             '''UPDATE "Processing_Status" 
                                SET "status" = 'Processing', 
@@ -326,8 +327,6 @@ class AsyncArchXAIDatabaseHandler:
             logger.error(f"Failed to clear image data: {e}")
             return None
 
-    # Korjattu save_htr_results()
-
     async def save_htr_results(
         self,
         doc_id: int,
@@ -341,10 +340,16 @@ class AsyncArchXAIDatabaseHandler:
         text_origin: str = "HTR",
         inference_mode: str = "Balanced",
     ) -> int:
-        """Save HTR results including transcription and line data."""
+        """
+        Save HTR results including transcription and line data.
+        
+        FIX: segment_id is now a coordinate-based hash string (e.g. "0_0", "100_200"),
+        NOT a sequential integer index. We build a proper mapping from segment_id 
+        to segment_database_id when creating Text_Segments records.
+        """
         if not self.pool:
             raise HTRDatabaseError("Database pool not available")
-        import json
+
         try:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
@@ -367,48 +372,44 @@ class AsyncArchXAIDatabaseHandler:
                         inference_mode, text_origin
                     )
                     
-                    # DEBUG: Log region_ids for all lines
-                    logger.debug(f"Line region_ids: {[getattr(l, 'region_id', None) for l in lines]}")
+                    logger.debug(f"Created Texts record: text_id={text_id}")
                     
-                    # Group lines by region_id (1-based segment number)
-                    segments_map: Dict[int, List[Any]] = {}
+                    # Build mapping: segment_id (string hash) -> segment_db_id (int)
+                    # Group lines by their segment_id
+                    segments_map: Dict[str, List[Any]] = {}
                     for line in lines:
-                        region_id = getattr(line, 'region_id', None)
-                        
-                        # Handle None, empty string, or invalid region_id
-                        if region_id is None or region_id == '' or region_id == 'None':
-                            seg_idx = 0  # Default to first segment
+                        seg_id = getattr(line, 'segment_id', None)
+                        # Handle None, empty string, or invalid segment_id
+                        if seg_id is None or seg_id == '' or str(seg_id) == 'None':
+                            seg_id = 'default'
                         else:
-                            try:
-                                seg_number = int(region_id)
-                                seg_idx = seg_number - 1  # Convert 1-based to 0-based
-                            except (ValueError, TypeError):
-                                seg_idx = 0
+                            seg_id = str(seg_id)
                         
-                        if seg_idx not in segments_map:
-                            segments_map[seg_idx] = []
-                        segments_map[seg_idx].append(line)
+                        if seg_id not in segments_map:
+                            segments_map[seg_id] = []
+                        segments_map[seg_id].append(line)
                     
-                    logger.debug(f"segments_map keys (0-based): {list(segments_map.keys())}")
-                    logger.debug(f"Lines per segment: {{k: len(v) for k, v in segments_map.items()}}")
+                    logger.debug(f"Unique segment_ids found: {list(segments_map.keys())}")
+                    logger.debug(f"Lines per segment_id: {{k: len(v) for k, v in segments_map.items()}}")
                     
-                    # Insert Text_Segments
-                    segment_id_map: Dict[int, int] = {}
-                    for seg_idx, seg_lines in sorted(segments_map.items()):
+                    # Insert Text_Segments records and build seg_id -> DB_id mapping
+                    segment_id_map: Dict[str, int] = {}  # string segment_id -> database segment_id
+                    
+                    for seg_idx, (seg_id, seg_lines) in enumerate(sorted(segments_map.items())):
                         first_line = seg_lines[0]
                         bbox_xmin = bbox_ymin = bbox_xmax = bbox_ymax = None
-                        polygon_coords = getattr(first_line, 'polygon', None) or getattr(first_line, 'region_polygon', None)
-                        if polygon_coords:
-                            coords = polygon_coords
-                            if coords and len(coords) >= 4:
-                                xs = [c[0] for c in coords]
-                                ys = [c[1] for c in coords]
-                                bbox_xmin, bbox_ymin = min(xs), min(ys)
-                                bbox_xmax, bbox_ymax = max(xs), max(ys)
+                        polygon_coords = getattr(first_line, 'region_polygon', None)
+                        if polygon_coords and len(polygon_coords) >= 4:
+                            xs = [c[0] for c in polygon_coords]
+                            ys = [c[1] for c in polygon_coords]
+                            bbox_xmin, bbox_ymin = min(xs), min(ys)
+                            bbox_xmax, bbox_ymax = max(xs), max(ys)
                         
-                        seg_confidence = sum(getattr(l, 'recognition_confidence', confidence_score) for l in seg_lines) / len(seg_lines) if seg_lines else 0
+                        seg_confidence = sum(
+                            getattr(l, 'recognition_confidence', confidence_score) for l in seg_lines
+                        ) / len(seg_lines) if seg_lines else 0
                         
-                        segment_id = await conn.fetchval(
+                        segment_db_id = await conn.fetchval(
                             '''
                             INSERT INTO "Text_Segments"
                             ("text_id", "segment_number", "category", "confidence_score",
@@ -422,7 +423,8 @@ class AsyncArchXAIDatabaseHandler:
                             json.dumps(polygon_coords) if polygon_coords else None,
                             len(seg_lines)
                         )
-                        segment_id_map[seg_idx] = segment_id
+                        # Store the mapping: original segment_id string -> database segment_id int
+                        segment_id_map[seg_id] = segment_db_id
                     
                     logger.debug(f"Created {len(segment_id_map)} segments: {segment_id_map}")
                     
@@ -439,18 +441,13 @@ class AsyncArchXAIDatabaseHandler:
                         if bbox and len(bbox) >= 4:
                             bbox_xmin, bbox_ymin, bbox_xmax, bbox_ymax = bbox
                         
-                        # Get segment_id from region_id (1-based segment number)
+                        # Get segment FK from segment_id mapping
+                        # FIX: Use the string segment_id to look up the database segment_id
                         line_segment_id = None
-                        region_id = getattr(line, 'region_id', None)
-                        
-                        # Handle None, empty string, or invalid region_id
-                        if region_id is not None and region_id != '' and region_id != 'None':
-                            try:
-                                seg_number = int(region_id)
-                                seg_idx = seg_number - 1  # Convert 1-based to 0-based
-                                line_segment_id = segment_id_map.get(seg_idx)
-                            except (ValueError, TypeError):
-                                pass
+                        seg_id = getattr(line, 'segment_id', None)
+                        if seg_id is not None and str(seg_id) != 'None' and str(seg_id) != '':
+                            seg_id_str = str(seg_id)
+                            line_segment_id = segment_id_map.get(seg_id_str)
                         
                         await conn.execute(
                             '''
