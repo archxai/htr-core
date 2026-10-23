@@ -343,7 +343,7 @@ class HTRService:
             # Initialize document with FULL metadata
             doc_id, pic_id = await self.db.initialize_document(
                 doc_type=doc_type,
-                storage_key=f'{file_hash}.jpg',
+                storage_key=storage_key,
                 file_hash=file_hash,
                 archive_origin='htr-core',
                 collection_type=doc_type,
@@ -429,6 +429,10 @@ class HTRService:
                 "lines": [
                     {
                         "text": l.text if hasattr(l, 'text') else "",
+<<<<<<< HEAD
+=======
+                        # FIX: Use recognition_confidence instead of non-existent 'confidence'
+>>>>>>> 5429b03 (Refactor HTR CLI for improved readability and functionality; update Docker configurations and environment variables; enhance database handling and model definitions; add metadata extraction service; improve error handling and logging; update README for clarity and completeness.)
                         "confidence": l.recognition_confidence if hasattr(l, 'recognition_confidence') else 0.0,
                         "bbox": l.bbox if hasattr(l, 'bbox') else None,
                         "orientation": l.orientation if hasattr(l, 'orientation') else "upright",
