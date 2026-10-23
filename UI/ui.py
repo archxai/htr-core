@@ -1,9 +1,13 @@
 from pathlib import Path
 import base64
+import io
 import json
 import os
+import time
+import mimetypes
 import gradio as gr
 import requests
+from PIL import Image
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -11,10 +15,17 @@ CSS_PATH = BASE_DIR / "styles.css"
 THEME_CONFIG_PATH = BASE_DIR / "theme_config.json"
 LOGO_PATH = BASE_DIR / "logo.png"
 
-# Load API base URL from environment (defaults to localhost for local development)
-API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8081")
+# Load API base URL from environment
+# Defaults are set for Docker networking - use service names, not localhost
+API_BASE_URL = os.getenv("API_BASE_URL", "http://htr-api:8081")
+CYRILLIC_API_URL = os.getenv("CYRILLIC_API_URL", "http://cyrillic-recognition-api:8091")
+IMAGES_API_URL = os.getenv("IMAGES_API_URL", "http://data-retriever:8000")
 PROCESS_URL = f"{API_BASE_URL}/process"
 LANGUAGES_URL = f"{API_BASE_URL}/languages"
+CYRILLIC_RECOGNIZE_URL = f"{CYRILLIC_API_URL}/recognize-lines"
+CYRILLIC_HEALTH_URL = f"{CYRILLIC_API_URL}/health"
+
+DEFAULT_LANGUAGES = ["estonian", "finnish", "latvian", "swedish"]
 
 
 def load_theme_config():
@@ -102,28 +113,54 @@ def image_to_base64(path):
     return encoded
 
 
-def get_languages():
+def is_cyrillic_available():
+    """Check if the Cyrillic recognition API is available."""
+    print(f"[DEBUG] Checking Cyrillic API at {CYRILLIC_HEALTH_URL}")
     try:
-        response = requests.get(LANGUAGES_URL, timeout=10)
-        response.raise_for_status()
+        response = requests.get(CYRILLIC_HEALTH_URL, timeout=5)
+        print(f"[DEBUG] Cyrillic API health check: {response.status_code}")
+        return response.status_code == 200
+    except requests.exceptions.RequestException as e:
+        print(f"[DEBUG] Cyrillic API check failed: {e}")
+        return False
 
-        data = response.json()
-        
-        if isinstance(data, dict) and "available_languages" in data:
-            languages = data.get("available_languages", [])
-        elif isinstance(data, list):
-            languages = data
-        else:
-            languages = []
 
-        if not languages:
-            return ["estonian", "finnish", "latvian", "swedish"]
+def get_languages():
+    max_retries = 10
+    retry_delay = 2
+    
+    for attempt in range(max_retries):
+        try:
+            response = requests.get(LANGUAGES_URL, timeout=10)
+            response.raise_for_status()
 
-        return languages
+            data = response.json()
+            
+            if isinstance(data, dict) and "available_languages" in data:
+                languages = data.get("available_languages", [])
+            elif isinstance(data, list):
+                languages = data
+            else:
+                languages = []
 
-    except requests.exceptions.RequestException as error:
-        print(f"Could not fetch languages from API: {error}")
-        return ["estonian", "finnish", "latvian", "swedish"]
+            if not languages:
+                return DEFAULT_LANGUAGES
+
+            # Convert list of objects to dict mapping code -> name
+            if languages and isinstance(languages[0], dict):
+                return {lang["code"]: lang["name"] for lang in languages}
+
+            return languages
+
+        except requests.exceptions.RequestException as error:
+            if attempt < max_retries - 1:
+                print(f"Could not fetch languages (attempt {attempt + 1}/{max_retries}), retrying in {retry_delay}s...")
+                time.sleep(retry_delay)
+            else:
+                print(f"Could not fetch languages from API: {error}")
+                return DEFAULT_LANGUAGES
+
+    return DEFAULT_LANGUAGES
 
 
 def get_confidence_color(value):
@@ -152,7 +189,40 @@ def format_seconds(value):
     return "Not available"
 
 
+def fetch_boxed_image(doc_id: int):
+    """Fetch the boxed image from the images API and return as PIL Image."""
+    if not doc_id:
+        return None
+    
+    try:
+        url = f"{IMAGES_API_URL}/images/document/{doc_id}"
+        print(f"[DEBUG] Fetching boxed image from {url}")
+        response = requests.get(url, params={"boxed": "true"}, timeout=30)
+        response.raise_for_status()
+        
+        data = response.json()
+        images = data.get("images", [])
+        
+        if images:
+            # Get the first image from the list
+            first_image = images[0]
+            hex_data = first_image.get("data")
+            if hex_data:
+                image_bytes = bytes.fromhex(hex_data)
+                return Image.open(io.BytesIO(image_bytes))
+        
+        return None
+    except requests.exceptions.RequestException as e:
+        print(f"[DEBUG] Failed to fetch boxed image: {e}")
+        return None
+    except Exception as e:
+        print(f"[DEBUG] Error processing boxed image: {e}")
+        return None
+
+
 def process_image(image_path, language, doc_type, rerun, alternative):
+    print(f"[DEBUG] process_image called with language={language}")
+
     if image_path is None:
         return (
             "Please upload an image first.",
@@ -160,39 +230,79 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             "",
             "",
             {},
+            None,
         )
 
+    # Use Cyrillic API for Russian language
+    if language == "russian":
+        print("[DEBUG] Routing to Cyrillic API")
+        return process_with_cyrillic_api(image_path)
+    
+    print(f"[DEBUG] Routing to HTR API with lang={language}")
+
+    # Default: use main HTR API
     try:
         with open(image_path, "rb") as image_file:
+            content_type, _ = mimetypes.guess_type(image_path)
+            if content_type is None:
+                content_type = "image/jpeg"
+
             response = requests.post(
                 PROCESS_URL,
                 params={
-                    "lang": language,
+                    "lang": language.lower(),
                     "doc_type": doc_type,
                     "rerun": rerun,
                     "alternative": alternative,
+                    "mode": "Balanced",
                 },
                 files={
-                    "file": image_file,
+                    "file": (os.path.basename(image_path), image_file, content_type),
                 },
                 timeout=180,
             )
 
+        print(f"[DEBUG] HTR API response status: {response.status_code}")
+
+        if response.status_code != 200:
+            print(f"[DEBUG] HTR API error response: {response.text}")
+
         response.raise_for_status()
+
         data = response.json()
 
         text = data.get("text", "")
-
-        confidence = data.get("confidence")
-        metrics = data.get("metrics", {})
+        confidence = data.get("confidence", 0.0)
         model_version = data.get("model_version", "Not available")
+
+        # Calculate average confidence from lines if overall confidence is missing
+        if not confidence:
+            lines = data.get("lines", [])
+            if lines:
+                confidences = [line.get("recognition_confidence", 0) for line in lines]
+                confidence = sum(confidences) / len(confidences) if confidences else 0.0
+
+        # Get detected language
+        detected_lang = data.get("detected_language_code")
+        detected_lang_display = f" ({detected_lang.upper()})" if detected_lang else ""
+
+        # Build metrics from response
+        metrics = {}
+        total_time = data.get("processing_time_ms")
+        if total_time:
+            metrics["total_time_sec"] = total_time / 1000
 
         summary = (
             f"**Status:** {data.get('status', 'unknown')}\n\n"
             f"**Confidence:** {get_confidence_color(confidence)}\n\n"
             f"**Processing time:** {format_seconds(metrics.get('total_time_sec'))}\n\n"
-            f"**Model version:** {model_version}"
+            f"**Model version:** {model_version}\n\n"
+            f"**Detected language:** {detected_lang.upper() if detected_lang else 'N/A'}"
         )
+
+        # Fetch boxed image
+        doc_id = data.get("doc_id")
+        boxed_image = fetch_boxed_image(doc_id) if doc_id else None
 
         return (
             text,
@@ -200,6 +310,7 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             format_lines(data),
             format_metrics(data),
             data,
+            boxed_image,
         )
 
     except requests.exceptions.RequestException as error:
@@ -209,6 +320,7 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             "",
             "",
             {},
+            None,
         )
 
     except Exception as error:
@@ -218,6 +330,114 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             "",
             "",
             {},
+            None,
+        )
+
+
+def process_with_cyrillic_api(image_path):
+    """Process image using the Cyrillic recognition API."""
+    print("[DEBUG] Checking Cyrillic API availability...")
+    if not is_cyrillic_available():
+        print("[DEBUG] Cyrillic API is NOT available")
+        return (
+            "",
+            "**Error:** Cyrillic recognition API is not available",
+            "",
+            "",
+            {},
+            None,
+        )
+
+    # Get model ID from health endpoint
+    model_id = "Cyrillic Model"
+    try:
+        health_response = requests.get(CYRILLIC_HEALTH_URL, timeout=5)
+        if health_response.status_code == 200:
+            health_data = health_response.json()
+            model_id = health_data.get("model_id", "Cyrillic Model")
+    except requests.exceptions.RequestException:
+        pass
+
+    print("[DEBUG] Cyrillic API is available, sending request...")
+    try:
+        with open(image_path, "rb") as image_file:
+            response = requests.post(
+                CYRILLIC_RECOGNIZE_URL,
+                files={
+                    "files": image_file,
+                },
+                timeout=180,
+            )
+
+        print(f"[DEBUG] Cyrillic API response status: {response.status_code}")
+        response.raise_for_status()
+        data = response.json()
+
+        results = data.get("results", [])
+        
+        if not results:
+            return (
+                "No text detected.",
+                f"**Status:** No results\n\n**Model:** {model_id}",
+                "",
+                "",
+                data,
+                None,
+            )
+
+        # Combine all recognized text
+        texts = [r.get("text", "") for r in results]
+        text = " ".join(texts)
+
+        # Calculate average confidence
+        confidences = [r.get("confidence", 0) for r in results if r.get("confidence")]
+        avg_confidence = sum(confidences) / len(confidences) if confidences else 0
+
+        summary = (
+            f"**Status:** Success\n\n"
+            f"**Confidence:** {get_confidence_color(avg_confidence)}\n\n"
+            f"**Lines recognized:** {len(results)}\n\n"
+            f"**Model:** {model_id}"
+        )
+
+        # Format individual line results
+        lines_md = "\n\n".join([
+            f"**Line {r.get('index', i) + 1}:** {r.get('text', '')}"
+            f" — {get_confidence_color(r.get('confidence', 0))}"
+            for i, r in enumerate(results)
+        ])
+
+        # Fetch boxed image
+        doc_id = data.get("doc_id")
+        boxed_image = fetch_boxed_image(doc_id) if doc_id else None
+
+        return (
+            text,
+            summary,
+            lines_md,
+            f"**Lines processed:** {len(results)}",
+            data,
+            boxed_image,
+        )
+
+    except requests.exceptions.RequestException as error:
+        return (
+            "",
+            f"**Error:** Cyrillic API request failed\n{error}",
+            "",
+            "",
+            {},
+            None,
+        )
+
+    except Exception as error:
+        return (
+            "",
+            f"**Error:** Something went wrong\n{error}",
+            "",
+            "",
+            {},
+            None,
         )
 
 
@@ -229,42 +449,29 @@ def format_lines(data):
 
     formatted_lines = []
 
-    for index, line in enumerate(lines, start=1):
-        line_number = line.get("line_number", index)
+    for line in lines:
+        line_number = line.get("line_number")
         text = line.get("text", "")
-        detection_confidence = line.get("detection_confidence", 1.0)
-        recognition_confidence = line.get("recognition_confidence", 0.0)
-
+        confidence = line.get("recognition_confidence", line.get("confidence", 0))
         formatted_lines.append(
             f"**Line {line_number}:** {text}\n"
-            f"&nbsp;&nbsp;&nbsp;&nbsp;Detection: {get_confidence_color(detection_confidence)} | "
-            f"Recognition: {get_confidence_color(recognition_confidence)}"
+            f"&nbsp;&nbsp;&nbsp;&nbsp;Recognition: {get_confidence_color(confidence)}"
         )
 
     return "\n\n".join(formatted_lines)
 
 
 def format_metrics(data):
-    metrics = data.get("metrics", {})
+    processing_time_ms = data.get("processing_time_ms")
 
-    if not metrics:
-        return "No metrics found."
+    if processing_time_ms:
+        return (
+            f"**Processing time:** {format_seconds(processing_time_ms / 1000)}\n\n"
+            f"**Regions detected:** {data.get('regions_detected', 0)}\n\n"
+            f"**Preprocessing:** {data.get('preprocessing_method', 'N/A')}"
+        )
 
-    total_time = metrics.get("total_time_sec")
-    det_time = metrics.get("detection_time_sec")
-    rec_time = metrics.get("recognition_time_sec")
-    regions_detected = metrics.get("regions_detected", 0)
-    lines_detected = metrics.get("lines_detected", 0)
-    lines_with_text = metrics.get("lines_with_text", 0)
-
-    return (
-        f"**Total time:** {format_seconds(total_time)}\n\n"
-        f"**Detection time:** {format_seconds(det_time)}\n\n"
-        f"**Recognition time:** {format_seconds(rec_time)}\n\n"
-        f"**Regions detected:** {regions_detected}\n\n"
-        f"**Lines detected:** {lines_detected}\n\n"
-        f"**Lines with text:** {lines_with_text}"
-    )
+    return "No metrics found."
 
 
 available_languages = get_languages()
@@ -341,9 +548,16 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
             )
 
     with gr.Accordion("Line-level results", open=False):
-        lines_output = gr.Markdown(
-            label="Lines",
-        )
+        with gr.Row():
+            with gr.Column(scale=1):
+                lines_output = gr.Markdown(
+                    label="Lines",
+                )
+            with gr.Column(scale=1):
+                boxed_image_output = gr.Image(
+                    label="Boxed Image",
+                    elem_classes=["boxed-image-display"],
+                )
 
     with gr.Accordion("Metrics", open=False):
         metrics_output = gr.Markdown(
@@ -370,6 +584,7 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
             lines_output,
             metrics_output,
             raw_output,
+            boxed_image_output,
         ],
     )
 
@@ -379,3 +594,4 @@ demo.launch(
     css=get_css_with_theme(),
     server_name="0.0.0.0",
 )
+

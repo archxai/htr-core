@@ -127,8 +127,13 @@ _public_url: Optional[str] = None
 
 
 def get_htr_service(
+<<<<<<< HEAD
     lang: _LangLiteralType = Query(..., description="Language of the text"),
     mode: Literal["Fast", "Balanced", "Accurate"] = Query("Balanced", description="Inference confidence mode"),
+=======
+    lang: HTRLanguage = Query(..., description="Language of the text"),
+    mode: str = Query("Balanced", description="Inference confidence mode"),
+>>>>>>> e0fb49b (feat(UI): Add Cyrillic recognition support and improve result display)
 ) -> HTRService:
     """Get or create an HTR service instance."""
     lang_code = lang.lower()
@@ -266,17 +271,36 @@ async def list_languages():
 @app.post("/process", response_model=HTRProcessResponse, tags=["Processing"])
 async def process_image(
     file: UploadFile = File(..., description="Image file to process"),
+<<<<<<< HEAD
     lang: _LangLiteralType = Query(..., description="Language of the text"),
     mode: Literal["Fast", "Balanced", "Accurate"] = Query("Balanced", description="Inference confidence mode"),
+=======
+    lang: str = Query(..., description="Language of the text"),
+    mode: str = Query("Balanced", description="Inference confidence mode"),
+>>>>>>> e0fb49b (feat(UI): Add Cyrillic recognition support and improve result display)
     doc_type: str = Query("Historical_Manuscript", description="Document category for database"),
     rerun: bool = Query(False, description="Force re-process"),
     alternative: bool = Query(False, description="Allow storing new results"),
     merge_lines: bool = Query(True, description="Merge overlapping line detections"),
-    service: HTRService = Depends(get_htr_service),
 ):
     start_time = time.time()
     
     try:
+        # Validate language
+        lang_code = lang.lower()
+        if lang_code not in LANGUAGE_MAP:
+            raise HTTPException(status_code=400, detail=f"Invalid language: {lang}. Available: {list(LANGUAGE_MAP.keys())}")
+        
+        # Get or create service
+        service_key = f"{lang_code}:{mode}"
+
+        if service_key not in _services:
+            logger.info(f"Creating new HTR service for language '{lang_code}' with mode '{mode}'")
+            _services[service_key] = HTRService(language=lang_code, mode=mode)
+            _services_started[service_key] = False
+
+        service = _services[service_key]
+
         # Validate file type
         if not file.content_type or not file.content_type.startswith('image/'):
             raise HTTPException(status_code=400, detail=f"Invalid file type: {file.content_type}")

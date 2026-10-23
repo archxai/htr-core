@@ -160,6 +160,8 @@ class HTRStandaloneProcessor:
                 text = str(result) if result else ""
                 confidence = 0.0
             
+            logger.info(f"Line {idx}: text='{text[:30]}...', confidence={confidence}")
+
             # Only add if there's actual text
             if text and text.strip():
                 # Safe extraction of bbox - ensure it's a proper 4-tuple of ints
