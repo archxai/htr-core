@@ -164,16 +164,30 @@ class HTRStandaloneProcessor:
 
             # Only add if there's actual text
             if text and text.strip():
+                # Safe extraction of bbox - ensure it's a proper 4-tuple of ints
+                raw_bbox = row.get('bbox')
+                if raw_bbox and len(raw_bbox) == 4:
+                    bbox = tuple(int(x) for x in raw_bbox)
+                else:
+                    bbox = (0, 0, 0, 0)
+
+                # Safe extraction of region_bbox
+                raw_region_bbox = row.get('region_bbox')
+                if raw_region_bbox and len(raw_region_bbox) == 4:
+                    region_bbox = tuple(int(x) for x in raw_region_bbox)
+                else:
+                    region_bbox = None
+
                 lines.append(LineResult(
                     line_number=len(lines) + 1,
                     text=text.strip(),
-                    bbox=tuple(row['bbox']),
-                    detection_confidence=float(row.get('confidence', 1)),
+                    bbox=bbox,
+                    detection_confidence=float(row.get('confidence', 1.0)),
                     recognition_confidence=confidence,
-                    region_id=str(row.get('segment_id', '0')),
+                    segment_id=str(row.get('segment_id', '0')),
                     polygon=row.get('coords'),
                     orientation=row.get('orientation', 'upright'),
-                    region_bbox=tuple(row.get('region_bbox')) if row.get('region_bbox') else None,
+                    region_bbox=region_bbox,
                     region_polygon=row.get('segment_coords'),
                 ))
         

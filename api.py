@@ -1,3 +1,4 @@
+# api.py
 """
 ArchXAI HTR API Server
 ======================
@@ -7,18 +8,34 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from contextlib import asynccontextmanager
-from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple, Literal, Union
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.responses import Response
+from pydantic import BaseModel, ConfigDict
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from htr_core.config import LANGUAGE_MAP, _load_languages
 from htr_core.service import HTRService
+
+# =============================================================================
+# LOAD LANGUAGES AT IMPORT TIME (before FastAPI starts)
+# =============================================================================
+_load_languages()
+
+# Build Literal type from loaded languages for Swagger dropdown
+AVAILABLE_LANGUAGES = sorted(LANGUAGE_MAP.keys())
+if AVAILABLE_LANGUAGES:
+    # Create Literal type dynamically: Literal["finnish", "swedish", ...]
+    _LangLiteralType = Literal[tuple(AVAILABLE_LANGUAGES)]
+else:
+    # Fallback if no languages loaded
+    _LangLiteralType = str
+    AVAILABLE_LANGUAGES = ["finnish", "swedish", "estonian", "latvian"]
 
 # Logging setup
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
@@ -29,34 +46,37 @@ logging.basicConfig(
 )
 logger = logging.getLogger("api")
 
+# Maximum file size: 50 MB
+MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
+
 LANGUAGES_FILE = Path(__file__).parent / "languages.json"
 
+# Ngrok configuration
+PUBLIC_URL = os.getenv("PUBLIC_URL", "false").lower() in ("true", "1", "yes")
+NGROK_AUTHTOKEN = os.getenv("NGROK_AUTHTOKEN")
 
-def _build_language_enum() -> type[Enum]:
-    """Create a FastAPI-compatible Enum from the loaded language map."""
-    if not LANGUAGE_MAP:
-        _load_languages()
-    
-    if not LANGUAGE_MAP:
-        raise RuntimeError(f"No languages loaded from '{LANGUAGES_FILE}'")
-    
-    lang_items = {name.capitalize(): name for name in sorted(LANGUAGE_MAP.keys())}
-    return Enum("HTRLanguage", lang_items)
-
-
-HTRLanguage = _build_language_enum()
+# Try to import pyngrok - it's optional
+try:
+    import pyngrok.ngrok as pyngrok_ngrok
+    TUNNEL_AVAILABLE = True
+except ImportError:
+    TUNNEL_AVAILABLE = False
+    logger.warning("pyngrok not installed. Ngrok tunnel will not be available. Install with: pip install pyngrok")
 
 
 class LineResultSummary(BaseModel):
+    """Summary of a recognized text line for API responses."""
     model_config = ConfigDict(frozen=True)
     line_number: int
     text: str
     confidence: float
     orientation: Optional[str] = "upright"
-    bbox: Optional[List[float]] = None
+    bbox: Optional[Tuple[int, int, int, int]] = None
+    segment_id: Optional[str] = None
 
 
 class HTRProcessResponse(BaseModel):
+    """Full response model for /process endpoint."""
     model_config = ConfigDict(frozen=True)
     status: str
     text: str = ""
@@ -89,6 +109,7 @@ class HealthResponse(BaseModel):
     languages: List[str]
     db_available: bool
     storage_available: bool
+    public_url: Optional[str] = None
 
 
 class LanguageInfo(BaseModel):
@@ -102,14 +123,20 @@ class LanguageInfo(BaseModel):
 # Global service management
 _services: Dict[str, HTRService] = {}
 _services_started: Dict[str, bool] = {}
+_public_url: Optional[str] = None
 
 
 def get_htr_service(
+<<<<<<< HEAD
     lang: HTRLanguage = Query(..., description="Language of the text"),
     mode: str = Query("Balanced", description="Inference confidence mode"),
+=======
+    lang: _LangLiteralType = Query(..., description="Language of the text"),
+    mode: Literal["Fast", "Balanced", "Accurate"] = Query("Balanced", description="Inference confidence mode"),
+>>>>>>> 5429b03 (Refactor HTR CLI for improved readability and functionality; update Docker configurations and environment variables; enhance database handling and model definitions; add metadata extraction service; improve error handling and logging; update README for clarity and completeness.)
 ) -> HTRService:
     """Get or create an HTR service instance."""
-    lang_code = lang.value
+    lang_code = lang.lower()
     service_key = f"{lang_code}:{mode}"
     
     if service_key not in _services:
@@ -123,17 +150,43 @@ def get_htr_service(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifecycle."""
-    logger.info("Starting HTR API server...")
+    global _public_url
     
-    try:
-        _load_languages()
-        logger.info(f"Loaded {len(LANGUAGE_MAP)} languages: {', '.join(LANGUAGE_MAP.keys())}")
-    except Exception as e:
-        logger.error(f"Failed to load languages: {e}")
+    logger.info("Starting HTR API server...")
+    logger.info(f"Loaded {len(AVAILABLE_LANGUAGES)} languages: {', '.join(AVAILABLE_LANGUAGES)}")
+    
+    # ── STARTUP: Create public tunnel if enabled ──────────────────────────────
+    if PUBLIC_URL and TUNNEL_AVAILABLE:
+        try:
+            if NGROK_AUTHTOKEN:
+                pyngrok_ngrok.set_auth_token(NGROK_AUTHTOKEN)
+            
+            port = int(os.getenv("PORT", 8081))
+            tunnel = pyngrok_ngrok.connect(port)
+            _public_url = tunnel.public_url
+            
+            logger.info(f"🌍 Ngrok tunnel created: {_public_url}")
+            print(f"\n{'='*60}")
+            print(f"🚀 API running at: http://localhost:{port}")
+            print(f"🌍 Public URL:     {_public_url}")
+            print(f"{'='*60}\n")
+        except Exception as e:
+            logger.warning(f"Failed to create ngrok tunnel: {e}. Starting without public URL.")
+            _public_url = None
+    elif PUBLIC_URL and not TUNNEL_AVAILABLE:
+        logger.warning("PUBLIC_URL=true but pyngrok is not installed. Install with: pip install pyngrok")
     
     logger.info("HTR API server started successfully")
     
     yield
+    
+    # ── SHUTDOWN ──────────────────────────────────────────────────────────────
+    if PUBLIC_URL and TUNNEL_AVAILABLE and _public_url:
+        try:
+            pyngrok_ngrok.kill()
+            logger.info("Ngrok tunnel closed")
+        except Exception:
+            pass
     
     logger.info("Shutting down HTR API server...")
     for service_key, service in _services.items():
@@ -145,6 +198,7 @@ async def lifespan(app: FastAPI):
     
     _services.clear()
     _services_started.clear()
+    _public_url = None
     logger.info("HTR API server shutdown complete")
 
 
@@ -158,7 +212,14 @@ app = FastAPI(
 
 @app.get("/", tags=["Root"])
 async def root():
-    return {"service": "ArchXAI HTR API", "version": "1.0.0", "docs": "/docs", "health": "/health", "languages": "/languages"}
+    return {
+        "service": "ArchXAI HTR API",
+        "version": "1.0.0",
+        "docs": "/docs",
+        "health": "/health",
+        "languages": "/languages",
+        "public_url": _public_url
+    }
 
 
 @app.get("/health", response_model=HealthResponse, tags=["Health"])
@@ -178,14 +239,16 @@ async def health_check():
         status="healthy",
         service="htr-api",
         version="1.0.0",
-        languages=list(LANGUAGE_MAP.keys()),
+        languages=AVAILABLE_LANGUAGES,
         db_available=db_available,
         storage_available=storage_available,
+        public_url=_public_url,
     )
 
 
 @app.get("/languages", response_model=List[LanguageInfo], tags=["Languages"])
 async def list_languages():
+    """List all available languages with their configurations."""
     languages = []
     for lang_code, config in LANGUAGE_MAP.items():
         if isinstance(config, dict):
@@ -195,7 +258,12 @@ async def list_languages():
             repo_id = config
             description = None
         
-        languages.append(LanguageInfo(code=lang_code, name=lang_code.capitalize(), repo_id=repo_id, description=description))
+        languages.append(LanguageInfo(
+            code=lang_code,
+            name=lang_code.capitalize(),
+            repo_id=repo_id,
+            description=description
+        ))
     
     return languages
 
@@ -203,14 +271,18 @@ async def list_languages():
 @app.post("/process", response_model=HTRProcessResponse, tags=["Processing"])
 async def process_image(
     file: UploadFile = File(..., description="Image file to process"),
+<<<<<<< HEAD
     lang: str = Query(..., description="Language of the text"),
     mode: str = Query("Balanced", description="Inference confidence mode"),
+=======
+    lang: _LangLiteralType = Query(..., description="Language of the text"),
+    mode: Literal["Fast", "Balanced", "Accurate"] = Query("Balanced", description="Inference confidence mode"),
+>>>>>>> 5429b03 (Refactor HTR CLI for improved readability and functionality; update Docker configurations and environment variables; enhance database handling and model definitions; add metadata extraction service; improve error handling and logging; update README for clarity and completeness.)
     doc_type: str = Query("Historical_Manuscript", description="Document category for database"),
     rerun: bool = Query(False, description="Force re-process"),
     alternative: bool = Query(False, description="Allow storing new results"),
     merge_lines: bool = Query(True, description="Merge overlapping line detections"),
 ):
-    import time
     start_time = time.time()
     
     try:
@@ -233,13 +305,29 @@ async def process_image(
         if not file.content_type or not file.content_type.startswith('image/'):
             raise HTTPException(status_code=400, detail=f"Invalid file type: {file.content_type}")
         
+        # Read with size check
         image_bytes = await file.read()
+        
         if len(image_bytes) == 0:
             raise HTTPException(status_code=400, detail="Empty file received")
         
+<<<<<<< HEAD
         logger.info(f"Processing: file={file.filename}, size={len(image_bytes)} bytes, lang={lang_code}, mode={mode}")
         
         # IMPORTANT: Ensure service is started before processing
+=======
+        # Add file size bound check
+        if len(image_bytes) > MAX_FILE_SIZE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File too large: {len(image_bytes):,} bytes. Maximum allowed: {MAX_FILE_SIZE_BYTES:,} bytes (50 MB)"
+            )
+        
+        logger.info(f"Processing: file={file.filename}, size={len(image_bytes):,} bytes, lang={lang}, mode={mode}")
+        
+        # Ensure service is started before processing
+        service_key = f"{lang}:{mode}"
+>>>>>>> 5429b03 (Refactor HTR CLI for improved readability and functionality; update Docker configurations and environment variables; enhance database handling and model definitions; add metadata extraction service; improve error handling and logging; update README for clarity and completeness.)
         if not _services_started.get(service_key, False):
             logger.info(f"Starting service {service_key}")
             await service.start()
@@ -258,13 +346,14 @@ async def process_image(
         # Build line summaries (only for non-cached results)
         lines = []
         if "lines" in result:
-            for i, line_data in enumerate(result.get("lines", []), start=1):
+            for line_data in result.get("lines", []):
                 lines.append(LineResultSummary(
-                    line_number=i,
+                    line_number=len(lines) + 1,
                     text=line_data.get("text", ""),
                     confidence=line_data.get("confidence", 0.0),
                     orientation=line_data.get("orientation", "upright"),
                     bbox=line_data.get("bbox"),
+                    segment_id=line_data.get("segment_id"),
                 ))
         
         elapsed_ms = (time.time() - start_time) * 1000

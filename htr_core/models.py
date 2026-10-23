@@ -1,3 +1,4 @@
+# htr_core/models.py
 from __future__ import annotations
 
 from enum import Enum
@@ -27,7 +28,21 @@ class RegionResult(BaseModel):
 
 
 class LineResult(BaseModel):
-    """Result model for a detected and recognized text line."""
+    """
+    Result model for a detected and recognized text line.
+    
+    Attributes:
+        line_number: Sequential line number in reading order (1-based)
+        text: Recognized text content
+        bbox: Bounding box (xmin, ymin, xmax, ymax) in image coordinates
+        detection_confidence: RF-DETR detection model confidence score [0, 1]
+        recognition_confidence: TrOCR recognition confidence score [0, 1]
+        segment_id: ID of the parent text region (from RF-DETR, coordinate-based hash)
+        polygon: Line polygon coordinates [[x1,y1], [x2,y2], ...]
+        orientation: Text line orientation (upright, upside_down, rotated_cw, rotated_ccw)
+        region_bbox: Bounding box of the parent text region (xmin, ymin, xmax, ymax)
+        region_polygon: Polygon coordinates of the parent text region
+    """
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     line_number: int
@@ -35,8 +50,13 @@ class LineResult(BaseModel):
     bbox: Tuple[int, int, int, int]  # (xmin, ymin, xmax, ymax)
     detection_confidence: float
     recognition_confidence: float
-    region_id: Optional[str] = None
+    segment_id: Optional[str] = None  # Parent region ID (coordinate-based hash)
     polygon: Optional[List[List[float]]] = None  # Line polygon coordinates
     orientation: str = "upright"
-    region_bbox: Optional[Tuple[int, int, int, int]] = None
+    region_bbox: Optional[Tuple[int, int, int, int]] = None  # Parent region bbox
     region_polygon: Optional[List[List[float]]] = None  # Parent region polygon
+
+    @property
+    def confidence(self) -> float:
+        """Alias for recognition_confidence for backward compatibility."""
+        return self.recognition_confidence
