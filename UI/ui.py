@@ -18,14 +18,11 @@ LOGO_PATH = BASE_DIR / "logo.png"
 # Load API base URL from environment
 # Defaults are set for Docker networking - use service names, not localhost
 API_BASE_URL = os.getenv("API_BASE_URL", "http://htr-api:8081")
-CYRILLIC_API_URL = os.getenv("CYRILLIC_API_URL", "http://cyrillic-recognition-api:8091")
 IMAGES_API_URL = os.getenv("IMAGES_API_URL", "http://data-retriever:8000")
 PROCESS_URL = f"{API_BASE_URL}/process"
 LANGUAGES_URL = f"{API_BASE_URL}/languages"
-CYRILLIC_RECOGNIZE_URL = f"{CYRILLIC_API_URL}/recognize-lines"
-CYRILLIC_HEALTH_URL = f"{CYRILLIC_API_URL}/health"
 
-DEFAULT_LANGUAGES = ["estonian", "finnish", "latvian", "swedish", "russian"]
+DEFAULT_LANGUAGES = ["estonian", "finnish", "latvian", "swedish"]
 
 
 def load_theme_config():
@@ -111,18 +108,6 @@ def image_to_base64(path):
         encoded = base64.b64encode(image_file.read()).decode("utf-8")
 
     return encoded
-
-
-def is_cyrillic_available():
-    """Check if the Cyrillic recognition API is available."""
-    print(f"[DEBUG] Checking Cyrillic API at {CYRILLIC_HEALTH_URL}")
-    try:
-        response = requests.get(CYRILLIC_HEALTH_URL, timeout=5)
-        print(f"[DEBUG] Cyrillic API health check: {response.status_code}")
-        return response.status_code == 200
-    except requests.exceptions.RequestException as e:
-        print(f"[DEBUG] Cyrillic API check failed: {e}")
-        return False
 
 
 def get_languages():
@@ -221,6 +206,16 @@ def fetch_boxed_image(doc_id: int):
 
 
 def process_image(image_path, language, doc_type, rerun, alternative):
+    """
+    Process image through HTR pipeline.
+    
+    All languages (including Russian) go through the main API,
+    which handles:
+    1. Image segmentation (detecting text lines)
+    2. Cropping line regions
+    3. Routing cropped lines to appropriate recognition backend
+       (e.g., Russian lines → cyrillic-recognition-api)
+    """
     print(f"[DEBUG] process_image called with language={language}")
 
     if image_path is None:
@@ -233,14 +228,8 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             None,
         )
 
-    # Use Cyrillic API for Russian language
-    if language == "russian":
-        print("[DEBUG] Routing to Cyrillic API")
-        return process_with_cyrillic_api(image_path)
-    
-    print(f"[DEBUG] Routing to HTR API with lang={language}")
+    print(f"[DEBUG] Routing all languages (including {language}) to HTR API")
 
-    # Default: use main HTR API
     try:
         with open(image_path, "rb") as image_file:
             content_type, _ = mimetypes.guess_type(image_path)
@@ -268,8 +257,11 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             print(f"[DEBUG] HTR API error response: {response.text}")
 
         response.raise_for_status()
-
         data = response.json()
+
+        # Debug: log backend info
+        model_meta = data.get("model_version", "unknown")
+        print(f"[DEBUG] Recognition model: {model_meta}")
 
         text = data.get("text", "")
         confidence = data.get("confidence", 0.0)
@@ -284,7 +276,6 @@ def process_image(image_path, language, doc_type, rerun, alternative):
 
         # Get detected language
         detected_lang = data.get("detected_language_code")
-        detected_lang_display = f" ({detected_lang.upper()})" if detected_lang else ""
 
         # Build metrics from response
         metrics = {}
@@ -317,113 +308,6 @@ def process_image(image_path, language, doc_type, rerun, alternative):
         return (
             "",
             f"**Error:** API request failed\n{error}",
-            "",
-            "",
-            {},
-            None,
-        )
-
-    except Exception as error:
-        return (
-            "",
-            f"**Error:** Something went wrong\n{error}",
-            "",
-            "",
-            {},
-            None,
-        )
-
-
-def process_with_cyrillic_api(image_path):
-    """Process image using the Cyrillic recognition API."""
-    print("[DEBUG] Checking Cyrillic API availability...")
-    if not is_cyrillic_available():
-        print("[DEBUG] Cyrillic API is NOT available")
-        return (
-            "",
-            "**Error:** Cyrillic recognition API is not available",
-            "",
-            "",
-            {},
-            None,
-        )
-
-    # Get model ID from health endpoint
-    model_id = "Cyrillic Model"
-    try:
-        health_response = requests.get(CYRILLIC_HEALTH_URL, timeout=5)
-        if health_response.status_code == 200:
-            health_data = health_response.json()
-            model_id = health_data.get("model_id", "Cyrillic Model")
-    except requests.exceptions.RequestException:
-        pass
-
-    print("[DEBUG] Cyrillic API is available, sending request...")
-    try:
-        with open(image_path, "rb") as image_file:
-            response = requests.post(
-                CYRILLIC_RECOGNIZE_URL,
-                files={
-                    "files": image_file,
-                },
-                timeout=180,
-            )
-
-        print(f"[DEBUG] Cyrillic API response status: {response.status_code}")
-        response.raise_for_status()
-        data = response.json()
-
-        results = data.get("results", [])
-        
-        if not results:
-            return (
-                "No text detected.",
-                f"**Status:** No results\n\n**Model:** {model_id}",
-                "",
-                "",
-                data,
-                None,
-            )
-
-        # Combine all recognized text
-        texts = [r.get("text", "") for r in results]
-        text = " ".join(texts)
-
-        # Calculate average confidence
-        confidences = [r.get("confidence", 0) for r in results if r.get("confidence")]
-        avg_confidence = sum(confidences) / len(confidences) if confidences else 0
-
-        summary = (
-            f"**Status:** Success\n\n"
-            f"**Confidence:** {get_confidence_color(avg_confidence)}\n\n"
-            f"**Lines recognized:** {len(results)}\n\n"
-            f"**Model:** {model_id}"
-        )
-
-        # Format individual line results
-        lines_md = "\n\n".join([
-            f"**Line {r.get('index', i) + 1}:** {r.get('text', '')}"
-            f" — {get_confidence_color(r.get('confidence', 0))}"
-            for i, r in enumerate(results)
-        ])
-
-        # Fetch boxed image
-        doc_id = data.get("doc_id")
-        boxed_image = fetch_boxed_image(doc_id) if doc_id else None
-
-        return (
-            text,
-            summary,
-            lines_md,
-            f"**Lines processed:** {len(results)}",
-            data,
-            boxed_image,
-        )
-
-    except requests.exceptions.RequestException as error:
-        return (
-            "",
-            f"**Error:** Cyrillic API request failed\n{error}",
             "",
             "",
             {},
@@ -594,4 +478,3 @@ demo.launch(
     css=get_css_with_theme(),
     server_name="0.0.0.0",
 )
-
