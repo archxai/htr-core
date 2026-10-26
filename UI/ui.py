@@ -25,7 +25,7 @@ LANGUAGES_URL = f"{API_BASE_URL}/languages"
 CYRILLIC_RECOGNIZE_URL = f"{CYRILLIC_API_URL}/recognize-lines"
 CYRILLIC_HEALTH_URL = f"{CYRILLIC_API_URL}/health"
 
-DEFAULT_LANGUAGES = ["estonian", "finnish", "latvian", "swedish"]
+DEFAULT_LANGUAGES = ["estonian", "finnish", "latvian", "swedish", "russian"]
 
 
 def load_theme_config():
