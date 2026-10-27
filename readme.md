@@ -1,224 +1,389 @@
-# ArchXAI HTR Core
-
-A high-performance, production-grade Handwritten Text Recognition (HTR) engine designed for the transcription of historical documents. This library combines **RF-DETR** for precise text line detection and **TrOCR** for sequence-to-sequence transcription, featuring a robust asynchronous persistence layer and S3-compatible object storage for large-scale archival processing.
-
-The engine is designed to be hardware-agnostic and can be integrated into CLI tools, FastAPI servers, or high-throughput batch processing pipelines.
-
-## 🚀 Features
-
-- **Hybrid Storage Architecture**: Integrates **PostgreSQL** for relational metadata and **MinIO** for binary object storage. This ensures that high-resolution images are stored efficiently in an S3-compatible environment while metadata remains searchable.
-- **Identity Guard & CAS**: Implements **Content-Addressable Storage (CAS)**. Images are hashed (SHA256) before processing; the hash serves as the unique key in MinIO and the database, automatically preventing duplicate storage and skipping redundant AI inference.
-- **Versioned Transcriptions (`--alternative`)**: Supports multi-model evaluation. Users can process the same image with different language models or versions, storing multiple transcription results for the same image for comparison and quality benchmarking.
-- **Dynamic Model Metadata**: Automatically extracts and stores model identifiers (Repo ID, Architecture, and Transformers version) from HuggingFace configurations, ensuring full traceability of every transcription.
-- **State-Aware Processing**: Integrated tracking of document lifecycles (Detection $\rightarrow$ Recognition $\rightarrow$ Finished) with an automatic **Orphan Cleanup** mechanism that purges "ghost" documents from the database on startup.
-- **Deep CPU & GPU Optimizations**: 
-    - **VRAM Protection**: Implements an asynchronous inference lock to prevent Out-of-Memory (OOM) crashes during high-concurrency batch processing.
-    - **Dynamic Quantization (int8)**: Reduces model size and increases inference speed on CPUs.
-    - **Smart Thread Management**: Capped at 32 threads to optimize throughput on high-core virtual servers.
-    - **Adaptive Batching**: Automatically adjusts batch sizes (e.g., 1 for CPU, 16 for GPU) to optimize memory bandwidth.
-- **Smart Text Ordering**: A graph-based topological sort using a Directed Acyclic Graph (DAG) ensures text lines are read in the correct logical sequence, regardless of detection order.
-- **Variable Image Support**: Custom monkey-patches to ViT embeddings allow the model to handle long, rectangular text lines (1024x192) without distortion.
-
----
-
-## 🛠 Installation & Setup
-
-### 1. PyTorch Installation
-**Critical:** Install PyTorch separately to match your hardware before installing the HTR Core. Visit the [Official PyTorch Page](https://pytorch.org/get-started/locally/).
-
-- **NVIDIA GPU (Example CUDA 12.1):** 
-  `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121`
-- **CPU Only:** 
-  `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`
-
-### 2. Install HTR Core
-```bash
-git clone https://github.com/archxai/htr-core
-cd htr-core
-pip install -e .
+db-core/readme.md
 ```
 
-### 3. Infrastructure Deployment (Strongly Recommended)
-To unlock the **Identity Guard**, **Alternative Processing**, and **MinIO Storage**, the `db-core` infrastructure is required.
+```markdown
+# ArchXAI DB-Core
 
-**Deploy via `db-core`:**
-The infrastructure is provided as a Dockerized solution including **PostgreSQL 18**, **MinIO (S3)**, and **Adminer**.
+Database and storage infrastructure for the ArchXAI HTR and OCR pipelines.
 
-1. Clone the infrastructure repository: [github.com/archxai/db-core](https://github.com/archxai/db-core).
-2. Run `docker compose up -d`. If you wan't to see the container logs in console directly, run without `-d`. Build if needed with `docker compose up --build` 
-3. Access the Adminer DB GUI via `http://localhost:8080` and the MinIO Console via `http://localhost:9001`. Or **replace the localhost** with your server true/internal IP. For example `http://192.168.35.130/9001 `
+## What It Does
 
-### 4. Environment Configuration
-There should be a `.env` file in the `htr-core` root with the following content to connect the engine to the db-core storate infrastructure (postgres + minio). If not create it:
+- **PostgreSQL Database**: Stores document metadata, HTR results, text lines with bounding boxes, detected languages, and processing status.
+- **SeaweedFS (S3 Compatible)**: High-performance object storage for original and processed images using content-addressable storage (SHA256).
+- **Language Detection Service**: Automatic language identification for transcribed text.
+- **Image Enhancement Service**: Intelligent image preprocessing for optimal HTR results.
+- **Metadata Extraction Service**: Extracts image metadata including EXIF data, file properties, and color information.
+
+## Quick Start
+
+```bash
+# Navigate to db-core directory
+cd db-core
+
+# Start infrastructure
+docker compose up -d
+
+# Verify services are running
+docker compose ps
+```
+
+## Access Services
+
+### Host Ports (Direct Access)
+
+| Service | URL | Credentials / Notes |
+|---------|-----|----------------------|
+| Database (Adminer) | http://localhost:8080 | DB_USER/DB_PASSWORD from .env |
+| Storage (S3 API) | http://localhost:9000 | Use S3 client with .env credentials |
+| Storage (Admin UI) | **REMOVED** | ⚠️ Security risk - see below |
+
+> **⚠️ Security Warning**: SeaweedFS Filer UI (formerly port 9001) has **no authentication by default**. It has been removed from the default configuration. Anyone accessing that port could browse, download, or delete all files.
+>
+> **For file browsing, use a secure S3 client instead:**
+> - AWS CLI: `aws s3 ls s3://archxai-images --endpoint-url http://localhost:9000`
+> - MinIO Client: `mc ls archxai/archxai-images`
+> - Cyberduck/WinSCP with S3 credentials from .env
+
+### Docker Network Services (Internal Only)
+
+These services are **NOT exposed to the host machine**. They run entirely in the Docker network and are accessed by htr-core and other services using container names.
+
+| Service | Docker Network URL | Used By |
+|---------|-------------------|---------|
+| Language Detection | `http://langdetect-archxai/detectlanguage` | htr-core |
+| Image Enhancement | `http://image-enhance-archxai/preprocess` | htr-core |
+| Metadata Extraction | `http://metadata-archxai/extract` | Reserved for future |
+| Data Retriever API | `http://data_retriever:8000` | External clients |
+
+To access these services from the host (for debugging), re-enable their ports in `docker-compose.yaml`:
+
+```yaml
+# In docker-compose.yaml, add ports back like this:
+services:
+  langdetect-archxai:
+    ports:
+      - "${LANGDETECT_PORT:-8101}:80"
+```
+
+## Microservices (Docker Network)
+
+These microservices run **inside the Docker network only**. They are accessed by other services (like htr-core) using container names.
+
+### Language Detection Service
+
+Automatic language identification for transcribed text.
+
+```bash
+# Health check (from inside Docker network)
+curl http://langdetect-archxai:80/health
+
+# Detect language (from inside Docker network)
+curl -X POST http://langdetect-archxai:80/detectlanguage \
+-H "Content-Type: application/json" \
+-d '{"text": "Tämä on suomea"}'
+```
+
+### Image Enhancement Service
+
+Intelligent image preprocessing for historical manuscripts.
+
+**Preprocessing Methods:**
+| Method | Description |
+|--------|-------------|
+| `auto` | Auto-detect best method based on image quality (recommended) |
+| `denoise` | Light non-local means denoising |
+| `denoise_strong` | Stronger denoising for very noisy documents |
+| `clahe` | Light CLAHE for contrast enhancement |
+| `stretch` | Mild histogram normalization |
+| `none` | No preprocessing |
+
+```bash
+# Health check (from inside Docker network)
+curl http://image-enhance-archxai:80/health
+
+# Preprocess image (from inside Docker network)
+curl -X POST http://image-enhance-archxai:80/preprocess \
+-H "Content-Type: application/json" \
+-d '{"image_base64": "...", "method": "auto"}'
+
+# Analyze image quality
+curl -X POST http://image-enhance-archxai:80/analyze \
+-H "Content-Type: application/json" \
+-d '{"image_base64": "..."}'
+
+# Enhance image (post-inference)
+curl -X POST http://image-enhance-archxai:80/enhance \
+-H "Content-Type: application/json" \
+-d '{"image_base64": "...", "method": "contrast"}'
+```
+
+**Enhancement Methods (post-inference):**
+| Method | Description |
+|--------|-------------|
+| `default` | No enhancement |
+| `contrast` | CLAHE contrast enhancement |
+| `binary` | Adaptive threshold binarization |
+| `sharpen` | Sharpening filter |
+| `denoise` | Denoising |
+| `upscale` | 2x upscaling |
+
+### Metadata Extraction Service
+
+Extracts comprehensive metadata from uploaded images.
+
+```bash
+# Health check (from inside Docker network)
+curl http://metadata-archxai:80/health
+
+# Extract metadata (from inside Docker network)
+curl -X POST http://metadata-archxai:80/extract \
+-F "file=@document.jpg"
+```
+
+**Extracted fields:** file_size_bytes, image_width, image_height, mime_type, original_filename, exif_make, exif_model, exif_datetime, color_mode, bit_depth, raw_exif_data
+
+## Stop & Clean
+
+```bash
+# Stop services
+docker compose down
+
+# Remove all data (careful!)
+# Only use this if all database data & storage data needs to be wiped.
+docker compose down -v
+rm -rf ./dbdata ./minio_data
+```
+
+## Environment Variables
+
+Check and configure `.env`. Note that while variable names retain the `MINIO_` prefix for compatibility with Python code, the backend is now SeaweedFS.
+
 ```env
-# Database Configuration
-# Note that these credentials are for development purposes only. In production, use environment variables or a secrets manager to store sensitive information securely.
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=archxai_db
-DB_USER=archxai_user
-DB_PASS=archxai_pass123
+# =============================================================================
+# GENERAL
+# =============================================================================
+TZ=UTC
 
-# --- MinIO Configuration ---
+# =============================================================================
+# DATABASE (PostgreSQL)
+# =============================================================================
+DB_USER=archxai_user
+DB_PASSWORD=archxai_pass123
+DB_NAME=archxai_db
+DB_DATA_PATH=./dbdata
+
+# Host port for PostgreSQL (container port is always 5432)
+POSTGRES_PORT=5432
+
+# =============================================================================
+# ADMINER (Database GUI)
+# =============================================================================
+# Host port for Adminer web interface
+ADMINER_PORT=8080
+
+# =============================================================================
+# S3 STORAGE (SeaweedFS)
+# =============================================================================
 MINIO_ROOT_USER=archxai_admin
 MINIO_ROOT_PASSWORD=archxai_secure_password_123
 MINIO_DATA_PATH=./minio_data
-MINIO_ENDPOINT=localhost:9000     
-MINIO_BUCKET=archxai-images      
 
-# App Settings
-LOG_LEVEL=INFO
+# Host ports for MinIO/S3
+MINIO_S3_PORT=9000
+MINIO_UI_PORT=9001
+
+# =============================================================================
+# DEBUG PORTS (optional - commented out by default)
+# =============================================================================
+# Uncomment if you need host access for debugging:
+# LANGDETECT_PORT=8101
+# IMAGE_ENHANCE_PORT=8102
+# METADATA_PORT=8103
+# DATA_RETRIEVER_PORT=8000
 ```
 
----
+## Database Schema
 
-## 💻 Usage
+The schema follows a **Region→Line Architecture** based on RF-DETR detection:
 
-### Option A: Command Line Interface (CLI)
-The CLI orchestrates the full pipeline: **Identity Check $\rightarrow$ MinIO Upload $\rightarrow$ Detection $\rightarrow$ Transcription $\rightarrow$ DB Persistence**.
-
-#### 🚀 Running on GPU (CUDA)
-```bash
-python cli.py /path/to/images/ --lang Estonian --device cuda --output-dir ./results
+```
+Documents
+└── Pictures (SHA256 hash, storage key)
+    └── Pictures_Metadata (image metadata, EXIF data)
+└── Texts (HTR transcription results)
+├── Text_Segments (text regions, class_id=1)
+│       └── polygon_coords (JSONB): Full region boundary
+│       └── line_count: Denormalized child line count
+│
+├── Text_Lines (individual lines, class_id 2-5)
+│       ├── polygon_coords (JSONB): Exact line boundary
+│       ├── orientation: upright | upside_down | rotated_cw | rotated_ccw
+│       └── line_segment_id → parent Text_Segments
+│
+├── Text_Language_Detections (detected languages)
+└── Processing_Status (pipeline tracking)
 ```
 
-#### ⚡ Running on CPU (Optimized)
-```bash
-python cli.py /path/to/images/ --lang Finnish --device cpu --output-dir ./results
+### Table Descriptions
+
+| Table | Description |
+|-------|-------------|
+| **Documents** | Top-level grouping for related images |
+| **Pictures** | Image metadata with SHA256 content-addressable storage |
+| **Pictures_Metadata** | Comprehensive image metadata (EXIF, file properties, color info) |
+| **Texts** | HTR/OCR transcription results with confidence scores |
+| **Text_Segments** | Text regions detected by RF-DETR (class_id=1). Contains parent polygon boundaries |
+| **Text_Lines** | Individual text lines with exact polygon boundaries and orientation |
+| **Text_Language_Detections** | Detected languages with confidence rankings |
+| **Processing_Status** | Pipeline status tracking (Pending → Processing → Completed/Failed) |
+
+### Polygon Storage
+
+Both `Text_Segments` and `Text_Lines` store exact polygon boundaries as JSONB:
+
+```json
+[[x1, y1], [x2, y2], [x3, y3], [x4, y4], ...]
 ```
 
-**Key CLI Arguments:**
-| Argument | Description | Default |
-| :--- | :--- | :--- |
-| `input` | Path to image or directory (Required) | N/A |
-| `--lang` | `Finnish`, `Swedish`, `Estonian`, `Latvian` | `Finnish` |
-| `--mode` | Confidence: `Fast`, `Balanced`, `Detailed` | `Balanced` |
-| `--device` | `cuda` or `cpu` | `None` (Auto) |
-| `--rerun` | Force re-process: deletes data from both DB and MinIO | `False` |
-| `--alternative`| Allow storing multiple model results for the same image | `False` |
-| `--doc-type` | Category for DB record | `Historical_Manuscript` |
+This enables:
+- Accurate line boundary reproduction
+- Proper visualization with polygon overlays
+- Support for rotated and non-rectangular text detection
 
-#### 📝 Example Execution Output
+### Line Orientation
 
-**Standard Pipeline Run (with Identity Guard skipping):**
-```text
-[*] Loading HTR models for language: Latvian...
-[*] Connecting to ArchXAI PostgreSQL database...
-[+] System ready.
+RF-DETR detects text lines with four orientation classes:
 
->>> Processing: Latvia.jpg
-[S] Image already processed. Skipping AI inference.
-```
+| Orientation | RF-DETR class_id | Description |
+|-------------|------------------|-------------|
+| `upright` | 2 | Normal horizontal text |
+| `upside_down` | 3 | Text rotated 180° |
+| `rotated_cw` | 4 | Text rotated 90° clockwise |
+| `rotated_ccw` | 5 | Text rotated 90° counter-clockwise |
 
-**Running with `--alternative` (Different Model):**
-```text
->>> Processing: Latvia.jpg
-[*] --alternative active: Checking if this specific model has processed the image...
-2026-05-18 15:20:10 - htr_core - INFO - Detection completed...
-[+] Successfully processed: Latvia.jpg (Stored as: 35906b9f...jpg)
-```
+## Mermaid diagram generated from ArchXAI-db-schema.sql
 
-### Option B: API Server (FastAPI)
-The FastAPI server provides a RESTful interface to the HTR engine with automatic documentation, language selection, and all pipeline features. The same features than in command line are usable also via API.
+```mermaid
 
-#### 🚀 Starting the API Server
-```bash
-# Activate your Python environment
-cd htr-core
-
-# Start the server
-python api.py
-```
-
-The server will start on `http://0.0.0.0:8081` by default.
-
-#### 🌐 Accessing the Interactive Documentation
-Once the server is running, visit the auto-generated interactive API documentation at:
-
-**Swagger UI**: `http://localhost:8081/docs` or again `http://youripaddress/8081/docs`
-
-This interactive interface allows you to:
-- View all available endpoints (`/process`, `/health`)
-- See parameter descriptions and examples
-- Test the API directly from your browser
-- Download the API specification in OpenAPI format
-
-#### 📝 Example API Requests
-
-**Process an image (Finnish language, default settings):**
-```bash
-curl -X 'POST' \
-  'http://localhost:8081/process' \
-  -H 'accept: application/json' \
-  -F 'file=@document.jpg'
-```
-
-**Process an image with specific options:**
-```bash
-curl -X 'POST' \
-  'http://localhost:8081/process?lang=Estonian&doc_type=Church_Record&rerun=true' \
-  -H 'accept: application/json' \
-  -F 'file=@document.jpg'
-```
-
-**Check server health:**
-```bash
-curl -X 'GET' 'http://localhost:8081/health' -H 'accept: application/json'
-```
-
-**Key API Query Parameters:**
-| Parameter | Description | Default |
-| :--- | :--- | :--- |
-| `lang` | Language of the text (`Finnish`, `Swedish`, `Estonian`, `Latvian`) | `Finnish` |
-| `doc_type` | Document category for database | `Historical_Manuscript` |
-| `rerun` | Force re-process: deletes previous DB and MinIO data | `false` |
-| `alternative` | Allow storing new results for the same image using a different model version | `false` |
-
-### Option C: Python Library Integration
-```python
-from htr_core.service import HTRService
-import asyncio
-
-async def main():
-    # Initialize service (Connects to DB and MinIO)
-    service = HTRService(language="Finnish", device="cuda")
-    await service.start()
+erDiagram
+    %% LEVEL 1 & 2: BASE ENTITIES
+    LANGUAGES ||--o{ TEXT_LANGUAGE_DETECTIONS : "lang_code"
+    KEYWORDS ||--o{ DOCUMENT_KEYWORDS : "keyword_id"
     
-    # Process image
-    result = await service.process_image("document.jpg")
-    print(f"Transcription: {result['text']}")
-    
-    await service.stop()
+    DOCUMENTS ||--o{ PICTURES : "document_id"
+    DOCUMENTS ||--o{ TEXTS : "document_id"
+    DOCUMENTS ||--o{ PROCESSING_STATUS : "document_id"
+    DOCUMENTS ||--o{ METADATA_GENERAL : "document_id"
+    DOCUMENTS ||--o{ DOCUMENT_KEYWORDS : "document_id"
 
-asyncio.run(main())
+    %% LEVEL 3: PICTURES & METADATA
+    PICTURES_METADATA ||--o| PICTURES : "metadata_id"
+    PICTURES ||--o{ TEXTS : "picture_id"
+
+    %% LEVEL 4: TEXTS & SEGMENTS
+    TEXTS ||--o{ TEXT_SEGMENTS : "text_id"
+    TEXTS ||--o{ TEXT_LINES : "text_id"
+    TEXTS ||--o{ TEXT_LANGUAGE_DETECTIONS : "text_id"
+    TEXTS ||--o{ PROCESSING_STATUS : "text_id"
+    TEXTS ||--o{ METADATA_ENTITIES : "text_id"
+    TEXTS ||--o{ METADATA_SENSITIVE : "text_id"
+    TEXTS ||--o{ SENTIMENT_ANALYSIS : "text_id"
+
+    %% LEVEL 5: LINE HIERARCHY
+    TEXT_SEGMENTS ||--o{ TEXT_LINES : "line_segment_id"
+
+    DOCUMENTS {
+        serial document_id PK
+        varchar document_type
+        timestamp created_at
+    }
+
+    PICTURES_METADATA {
+        serial metadata_id PK
+        bigint file_size_bytes
+        int image_width
+        int image_height
+        varchar mime_type
+        varchar original_filename
+        jsonb raw_exif_data
+        varchar preprocessing_method
+    }
+
+    PICTURES {
+        serial picture_id PK
+        int document_id FK
+        int metadata_id FK
+        char sha256_hash
+        text file_path
+    }
+
+    TEXTS {
+        serial text_id PK
+        int document_id FK
+        int picture_id FK
+        text original_raw_text
+        text corrected_text
+        real confidence_score
+        varchar detected_language_code
+        jsonb model_details
+    }
+
+    TEXT_SEGMENTS {
+        serial segment_id PK
+        int text_id FK
+        jsonb polygon_coords
+        int line_count
+        real bbox_area
+    }
+
+    TEXT_LINES {
+        serial line_id PK
+        int text_id FK
+        int segment_id FK
+        text line_text
+        jsonb polygon_coords
+        text_line_orientation orientation
+    }
+
+    TEXT_LANGUAGE_DETECTIONS {
+        serial detection_id PK
+        int text_id FK
+        varchar lang_code FK
+        real confidence
+    }
+
+    PROCESSING_STATUS {
+        int document_id PK, FK
+        processing_status status
+        varchar current_stage
+        text error_log
+    }
 ```
 
----
 
-## 📁 Project Structure
+## Troubleshooting
 
-```text
-htr-core/
-├── pyproject.toml          # Package metadata and dependencies
-├── README.md               # Project documentation
-├── cli.py                  # Async orchestrator and CLI wrapper
-├── api.py                  # FastAPI server with interactive docs
-└── htr_core/               # Core library source code
-    ├── __init__.py         # Package entry point
-    ├── core.py             # HTR Engine, Model Logic, and Graph Ordering
-    ├── service.py          # Pipeline Orchestrator (MinIO + DB + AI)
-    ├── storage.py          # MinIO S3 Client Handler
-    └── database.py         # Asyncpg Handler & Identity Guard logic
+```bash
+# Check logs
+docker compose logs postgres-archxai
+docker compose logs minio-archxai
+docker compose logs langdetect_archxai
+docker compose logs image_enhance_archxai
+docker compose logs metadata_archxai
+
+# Verify database connection (from container)
+docker exec -it archxai_db psql -U archxai_user -d archxai_db -c "\dt"
+
+# Test microservice health (from container)
+docker exec -it archxai_db curl http://langdetect-archxai:80/health
+docker exec -it archxai_db curl http://image-enhance-archxai:80/health
+
+# Access database from host
+psql -h localhost -p 5432 -U archxai_user archxai_db
+
+# Access Adminer from browser
+# http://localhost:8080
 ```
 
-## ⚙️ Technical Specifications
-
-- **Line Detection**: `RFDETRSeg2XLarge` (DINOv2 Backbone).
-- **Transcription**: `VisionEncoderDecoderModel` (TrOCR).
-- **Storage**: Hybrid PostgreSQL 18 + MinIO (S3-Compatible).
-- **Concurrency**: Hybrid Async I/O (DB/Storage) and Synchronous compute (PyTorch).
-- **Memory Management**: `asyncio.Lock` for GPU VRAM protection and dynamic `qint8` quantization.
-- **Positioning**: ViT embedding patches applied to handle non-square aspect ratios.
-
-## 📜 License
-[Specify your license, e.g., MIT / Apache, etc.]
+# Technical details
+[For more technical details](technicalreadme.md)

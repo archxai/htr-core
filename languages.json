@@ -1,0 +1,29 @@
+{
+  "estonian": {
+    "repo": "Kansallisarkisto/estonian-large-handwritten",
+    "description": "Estonian 19th-century manuscripts",
+    "backend": "local-pytorch"
+  },
+  "finnish": {
+    "repo": "Kansallisarkisto/multicentury-htr-model-onnx",
+    "description": "Finnish multi-century HTR (ONNX optimized)",
+    "backend": "local-onnx"
+  },
+  "swedish": {
+    "repo": "Kansallisarkisto/multicentury-htr-model-onnx",
+    "description": "Swedish multi-century HTR (ONNX optimized)",
+    "backend": "local-onnx"
+  },
+  "latvian": {
+    "repo": "Kansallisarkisto/latvian-large-handwritten",
+    "description": "Latvian historical texts",
+    "backend": "local-pytorch"
+  },
+  "russian": {
+    "repo": "Kansallisarkisto/cyrillic-large-handwritten-onnx",
+    "description": "Historical Russian Cyrillic handwriting",
+    "backend": "remote-onnx",
+    "endpoint": "http://cyrillic-recognition-api:8091",
+    "timeout": 180
+  }
+}

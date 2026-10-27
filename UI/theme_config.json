@@ -1,0 +1,29 @@
+{
+    "background": {
+        "primary": "#0b1120",
+        "secondary": "#111827",
+        "input": "#020617"
+    },
+    "text": {
+        "primary": "#e5e7eb",
+        "secondary": "#94a3b8",
+        "placeholder": "#64748b",
+        "header": "#f8fafc"
+    },
+    "borders": {
+        "default": "#1e3a5f",
+        "input_default": "#334155",
+        "input_focus": "#38bdf8"
+    },
+    "confidence": {
+        "green": {"threshold_min": 95, "hex": "#22c55e"},
+        "yellow": {"threshold_min": 80, "hex": "#eab308"},
+        "orange": {"threshold_min": 60, "hex": "#f97316"},
+        "red": {"threshold_min": 0, "hex": "#ef4444"}
+    },
+    "accent": {
+        "primary": "#2563eb",
+        "hover": "#1d4ed8",
+        "glow": "#38bdf8"
+    }
+}

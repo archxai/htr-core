@@ -5,3 +5,6 @@ db_ref/
 .continue/
 .vscode/
 core.workspace*
+htr_models/*
+results/*
+cyrillic_models/*

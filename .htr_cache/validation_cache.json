@@ -1,0 +1,42 @@
+{
+  "Kansallisarkisto/estonian-large-handwritten": {
+    "valid": true,
+    "repo_id": "Kansallisarkisto/estonian-large-handwritten",
+    "model_type": "vision-encoder-decoder",
+    "architecture": "VisionEncoderDecoderModel",
+    "transformers_version": "5.8.0",
+    "timestamp": 1779794901
+  },
+  "Kansallisarkisto/multicentury-htr-model": {
+    "valid": true,
+    "repo_id": "Kansallisarkisto/multicentury-htr-model",
+    "model_type": "vision-encoder-decoder",
+    "architecture": "VisionEncoderDecoderModel",
+    "transformers_version": "4.35.2",
+    "timestamp": 1779794901
+  },
+  "Kansallisarkisto/latvian-large-handwritten": {
+    "valid": true,
+    "repo_id": "Kansallisarkisto/latvian-large-handwritten",
+    "model_type": "vision-encoder-decoder",
+    "architecture": "VisionEncoderDecoderModel",
+    "transformers_version": "4.44.0",
+    "timestamp": 1779794901
+  },
+  "Kansallisarkisto/cyrillic-large-handwritten-onnx": {
+    "valid": true,
+    "repo_id": "Kansallisarkisto/cyrillic-large-handwritten-onnx",
+    "model_type": "vision-encoder-decoder",
+    "architecture": "VisionEncoderDecoderModel",
+    "transformers_version": "5.1.0",
+    "timestamp": 1779796431
+  },
+  "Kansallisarkisto/cyrillic-large-handwritten": {
+    "valid": true,
+    "repo_id": "Kansallisarkisto/cyrillic-large-handwritten",
+    "model_type": "vision-encoder-decoder",
+    "architecture": "VisionEncoderDecoderModel",
+    "transformers_version": "5.1.0",
+    "timestamp": 1779798036
+  }
+}
