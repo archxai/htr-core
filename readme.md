@@ -1,7 +1,3 @@
-db-core/readme.md
-```
-
-```markdown
 # ArchXAI DB-Core
 
 Database and storage infrastructure for the ArchXAI HTR and OCR pipelines.
