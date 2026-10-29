@@ -9,6 +9,18 @@ import gradio as gr
 import requests
 from PIL import Image
 
+# =============================================================================
+# TIMEOUT CONFIGURATION
+# =============================================================================
+# Maximum time to wait for HTR API response (in seconds)
+# Large historical documents with many text lines can take 5-10+ minutes
+DEFAULT_TIMEOUT = 600  # 10 minutes
+
+# Timeout for fetching boxed images
+IMAGE_FETCH_TIMEOUT = 60  # 1 minute
+
+# Timeout for language API calls
+LANGUAGE_API_TIMEOUT = 30  # 30 seconds
 
 BASE_DIR = Path(__file__).resolve().parent
 CSS_PATH = BASE_DIR / "styles.css"
@@ -116,7 +128,7 @@ def get_languages():
     
     for attempt in range(max_retries):
         try:
-            response = requests.get(LANGUAGES_URL, timeout=10)
+            response = requests.get(LANGUAGES_URL, timeout=LANGUAGE_API_TIMEOUT)
             response.raise_for_status()
 
             data = response.json()
@@ -182,7 +194,7 @@ def fetch_boxed_image(doc_id: int):
     try:
         url = f"{IMAGES_API_URL}/images/document/{doc_id}"
         print(f"[DEBUG] Fetching boxed image from {url}")
-        response = requests.get(url, params={"boxed": "true"}, timeout=30)
+        response = requests.get(url, params={"boxed": "true"}, timeout=IMAGE_FETCH_TIMEOUT)
         response.raise_for_status()
         
         data = response.json()
@@ -215,6 +227,9 @@ def process_image(image_path, language, doc_type, rerun, alternative):
     2. Cropping line regions
     3. Routing cropped lines to appropriate recognition backend
        (e.g., Russian lines → cyrillic-recognition-api)
+    
+    Note: Processing large historical documents with many text lines can take
+    several minutes. The timeout is set to 10 minutes to accommodate this.
     """
     print(f"[DEBUG] process_image called with language={language}")
 
@@ -248,7 +263,7 @@ def process_image(image_path, language, doc_type, rerun, alternative):
                 files={
                     "file": (os.path.basename(image_path), image_file, content_type),
                 },
-                timeout=180,
+                timeout=DEFAULT_TIMEOUT,  # Use configured timeout (10 minutes)
             )
 
         print(f"[DEBUG] HTR API response status: {response.status_code}")
@@ -304,10 +319,36 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             boxed_image,
         )
 
-    except requests.exceptions.RequestException as error:
+    except requests.exceptions.Timeout:
+        error_msg = (
+            f"**Error:** Request timed out after {DEFAULT_TIMEOUT} seconds.\n\n"
+            f"The document may be too large or contain many text lines. "
+            f"Large historical documents can take several minutes to process.\n\n"
+            f"**Troubleshooting:**\n"
+            f"- Try with a smaller image\n"
+            f"- Check if the HTR API is running properly\n"
+            f"- Consider using the CLI for very large batches"
+        )
         return (
             "",
-            f"**Error:** API request failed\n{error}",
+            error_msg,
+            "",
+            "",
+            {},
+            None,
+        )
+    except requests.exceptions.RequestException as error:
+        error_msg = (
+            f"**Error:** API request failed\n\n"
+            f"**Details:** {str(error)}\n\n"
+            f"**Possible causes:**\n"
+            f"- HTR API is not running\n"
+            f"- Network connectivity issues\n"
+            f"- Invalid image format"
+        )
+        return (
+            "",
+            error_msg,
             "",
             "",
             {},
@@ -315,9 +356,13 @@ def process_image(image_path, language, doc_type, rerun, alternative):
         )
 
     except Exception as error:
+        error_msg = (
+            f"**Error:** Something went wrong\n\n"
+            f"**Details:** {str(error)}"
+        )
         return (
             "",
-            f"**Error:** Something went wrong\n{error}",
+            error_msg,
             "",
             "",
             {},
@@ -418,6 +463,16 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
             submit_button = gr.Button(
                 "Recognize text",
                 variant="primary",
+            )
+            
+            # Info text about processing time
+            gr.HTML(
+                """
+                <div style="margin-top: 10px; padding: 10px; background: rgba(37, 99, 235, 0.1); border-radius: 8px; font-size: 12px; color: #94a3b8;">
+                    <strong>Note:</strong> Processing large historical documents with many text lines 
+                    can take several minutes. Please be patient while the AI analyzes your document.
+                </div>
+                """
             )
 
         with gr.Column(scale=2, elem_classes=["result-panel"]):
