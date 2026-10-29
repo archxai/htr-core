@@ -1,3 +1,4 @@
+# htr_core/recognition.py
 """
 Text recognition module for HTR using TrOCR.
 Supports both PyTorch and ONNX models with automatic detection.
@@ -21,6 +22,9 @@ logger = logging.getLogger("htr_core.recognition")
 
 IMG_HEIGHT, IMG_WIDTH = 192, 1024
 _PATCH_APPLIED, _PATCH_LOCK = False, Lock()
+
+# Enable ONNX external data loading before any ONNX operations
+os.environ['ONNXRUNTIME_ALLOW_EXTERNAL_DATA'] = '1'
 
 
 def _patch_vit_embeddings() -> None:
@@ -150,6 +154,70 @@ def _onnx_predict_text(
     return stripped_text, confidence
 
 
+def _create_onnx_session_options() -> 'onnxruntime.SessionOptions':
+    """
+    Create ONNX Runtime session options with proper configuration
+    for loading models with external data files.
+    """
+    import onnxruntime
+    
+    sess_options = onnxruntime.SessionOptions()
+    sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+    
+    # Use configured thread count for better CPU utilization
+    sess_options.intra_op_num_threads = ONNX_THREADS
+    sess_options.inter_op_num_threads = min(4, max(1, ONNX_THREADS // 2))
+    
+    # Enable parallel execution for operators that support it
+    sess_options.execution_mode = onnxruntime.ExecutionMode.ORT_PARALLEL
+    
+    # Allow external data paths (HuggingFace stores large models as separate files)
+    try:
+        sess_options.add_session_config_entry(
+            "session.load_model_format.allow_external_data_for_initializers",
+            "true"
+        )
+    except Exception as e:
+        logger.warning(f"Could not set external data config: {e}")
+    
+    return sess_options
+
+
+def _load_onnx_model(model_path: str, providers: List[str]) -> 'onnxruntime.InferenceSession':
+    """
+    Load an ONNX model with proper handling of external data files.
+    
+    HuggingFace stores large ONNX models with data in separate .onnx.data files.
+    ONNX Runtime needs to be configured to allow these external files.
+    """
+    import onnxruntime
+    
+    # Create session options with external data support
+    sess_options = _create_onnx_session_options()
+    
+    # First attempt: standard load
+    try:
+        return onnxruntime.InferenceSession(model_path, sess_options=sess_options, providers=providers)
+    except Exception as e:
+        logger.warning(f"Standard ONNX load failed: {e}")
+    
+    # Second attempt: try with different providers order
+    try:
+        alt_providers = providers[::-1] if len(providers) > 1 else providers
+        return onnxruntime.InferenceSession(model_path, sess_options=sess_options, providers=alt_providers)
+    except Exception as e:
+        logger.warning(f"Alternative provider order failed: {e}")
+    
+    # Third attempt: disable optimization
+    try:
+        fallback_options = onnxruntime.SessionOptions()
+        fallback_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        return onnxruntime.InferenceSession(model_path, sess_options=fallback_options, providers=providers)
+    except Exception as e:
+        logger.error(f"All ONNX loading attempts failed: {e}")
+        raise RuntimeError(f"Failed to load ONNX model: {model_path}") from e
+
+
 class TextRecognitionONNX:
     """ONNX-based text recognition for CUDA/CPU acceleration."""
     
@@ -178,6 +246,8 @@ class TextRecognitionONNX:
             local_path = snapshot_download(repo_id=self.model_path)
         except Exception:
             local_path = self.model_path
+        
+        logger.info(f"Model downloaded/extracted to: {local_path}")
         
         # Determine providers
         providers = ['CPUExecutionProvider']
@@ -210,23 +280,27 @@ class TextRecognitionONNX:
         if not os.path.exists(decoder_path):
             raise FileNotFoundError(f"Decoder model not found: {decoder_path}")
         
-        import onnxruntime
-        
-        sess_options = onnxruntime.SessionOptions()
-        sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
-        
-        # Use configured thread count for better CPU utilization
-        sess_options.intra_op_num_threads = ONNX_THREADS
-        sess_options.inter_op_num_threads = min(4, max(1, ONNX_THREADS // 2))
-        
-        # Enable parallel execution for operators that support it
-        sess_options.execution_mode = onnxruntime.ExecutionMode.ORT_PARALLEL
-        
         print(f"Loading ONNX encoder from {encoder_path}...")
-        self.encoder = onnxruntime.InferenceSession(encoder_path, sess_options=sess_options, providers=providers)
+        logger.info(f"Encoder path: {encoder_path}")
+        
+        # Check for external data files
+        encoder_data_path = encoder_path + ".data"
+        decoder_data_path = decoder_path + ".data"
+        
+        if os.path.exists(encoder_data_path):
+            logger.info(f"Found external encoder data: {encoder_data_path}")
+        if os.path.exists(decoder_data_path):
+            logger.info(f"Found external decoder data: {decoder_data_path}")
+        
+        # Load with external data support
+        self.encoder = _load_onnx_model(encoder_path, providers)
+        print(f"✓ ONNX encoder loaded")
         
         print(f"Loading ONNX decoder from {decoder_path}...")
-        self.decoder = onnxruntime.InferenceSession(decoder_path, sess_options=sess_options, providers=providers)
+        logger.info(f"Decoder path: {decoder_path}")
+        
+        self.decoder = _load_onnx_model(decoder_path, providers)
+        print(f"✓ ONNX decoder loaded")
         
         print(f"✓ ONNX models loaded | Providers: {providers} | Threads: {ONNX_THREADS}")
         logger.info(f"✓ ONNX recognition model loaded: {self.model_path}")
