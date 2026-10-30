@@ -11,6 +11,15 @@ __pycache__
 *.egg-info
 .eggs
 
+# Hugging Face model caches - runtime volumes, never part of image build
+htr_models/
+cyrillic_models/
+
+# Other runtime/cache directories
+.htr_cache/
+__pycache__/
+*.pyc
+
 # Test / development data — not needed at runtime
 testfiles/
 images/

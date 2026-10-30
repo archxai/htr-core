@@ -1,54 +1,120 @@
 services:
+
   htr-api:
     image: archxai/htr-core:latest
     container_name: htr-api
-    build: {context: ., dockerfile: Dockerfile}
-    ports: ["8081:8081"]
-    env_file: [./htr_core/.env]
+
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    ports:
+      - "8081:8081"
+
+    env_file:
+      - ./htr_core/.env
+
     environment:
       HF_HOME: ${HF_HOME:-/root/.cache/huggingface}
       HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
       HTR_LANGUAGES_FILE: /app/languages.json
-    volumes: [./testfiles:/app/testfiles, ./htr_models:/root/.cache/huggingface]
-    networks: [archxai-internal]
-    command: ["python","api.py"]
+
+      # Store materialized ONNX files as real files.
+      # This avoids Hugging Face symlink / ONNX external-data path issues.
+      ARCHXAI_ONNX_MATERIALIZED_DIR: /root/.cache/huggingface/materialized_onnx
+
+    volumes:
+      - ./testfiles:/app/testfiles
+      - ./htr_models:/root/.cache/huggingface
+
+    networks:
+      - archxai-internal
+
+    command:
+      - python
+      - api.py
+
     depends_on:
-      cyrillic-recognition-api: {condition: service_healthy}
+      cyrillic-recognition-api:
+        condition: service_healthy
+
 
   htr-ui:
     image: archxai/htr-core:latest
     container_name: htr-ui
-    build: {context: ., dockerfile: Dockerfile}
-    ports: ["7860:7860"]
+
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    ports:
+      - "7860:7860"
+
     environment:
       API_BASE_URL: http://htr-api:8081
       CYRILLIC_API_URL: http://cyrillic-recognition-api:8091
+
     volumes:
       - ./UI:/app/UI
-    networks: [archxai-internal]
+
+    networks:
+      - archxai-internal
+
     depends_on:
       - htr-api
-    command: ["python", "-m", "gradio", "UI/ui.py"]
+
+    command:
+      - python
+      - -m
+      - gradio
+      - UI/ui.py
+
 
   htr-cli:
     image: archxai/htr-core:latest
     container_name: htr-cli-batch
-    build: {context: ., dockerfile: Dockerfile}
-    env_file: [./htr_core/.env]
+
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    env_file:
+      - ./htr_core/.env
+
     environment:
       HF_HOME: ${HF_HOME:-/root/.cache/huggingface}
       HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
       HTR_LANGUAGES_FILE: /app/languages.json
-    volumes: [./images:/images:ro, ./htr_models:/root/.cache/huggingface]
-    networks: [archxai-internal]
-    command: ["python","cli.py","/images","--lang","finnish"]
-    profiles: [batch]
+
+      # Same ONNX workaround as htr-api
+      ARCHXAI_ONNX_MATERIALIZED_DIR: /root/.cache/huggingface/materialized_onnx
+
+    volumes:
+      - ./images:/images:ro
+      - ./htr_models:/root/.cache/huggingface
+
+    networks:
+      - archxai-internal
+
+    command:
+      - python
+      - cli.py
+      - /images
+      - --lang
+      - finnish
+
+    profiles:
+      - batch
+
+
   cyrillic-recognition-api:
     image: archxai/cyrillic-recognition:latest
     container_name: cyrillic-recognition-api
+
     build:
       context: ./cyrillic-recognition
       dockerfile: Dockerfile
+
     environment:
       MODEL_ID: Kansallisarkisto/cyrillic-large-handwritten-onnx
       MODEL_REVISION: main
@@ -57,14 +123,16 @@ services:
       MAX_NEW_TOKENS: ${CYRILLIC_MAX_NEW_TOKENS:-128}
       NUM_BEAMS: ${CYRILLIC_NUM_BEAMS:-1}
       HF_HOME: /root/.cache/huggingface
+
     volumes:
       - ./cyrillic_models:/root/.cache/huggingface
-    #ports:
-      #- "8091:8091"
+
     networks:
       - archxai-internal
+
     restart: unless-stopped
 
-networks:
-  archxai-internal: {external: true}
 
+networks:
+  archxai-internal:
+    external: true

@@ -12,6 +12,10 @@ dependencies = [
   "fastapi", "python-multipart", "uvicorn", "httpx>=0.24.0",
   "huggingface-hub>=0.16.0", "pydantic>=2.0.0"
 ]
+
+[tool.setuptools]
+packages = ["htr_core"]
+
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "black", "isort", "mypy", "httpx"]
 ngrok = ["pyngrok>=7.0.0"]
