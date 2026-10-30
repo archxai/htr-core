@@ -1,3 +1,4 @@
+# htr_core/recognition.py
 """
 Text recognition module for HTR using TrOCR.
 Supports both PyTorch and ONNX models with automatic detection.
@@ -176,6 +177,9 @@ def _materialize_onnx_model(model_path: str) -> str:
         )
 
     return str(target_model)
+
+# Enable ONNX external data loading before any ONNX operations
+os.environ['ONNXRUNTIME_ALLOW_EXTERNAL_DATA'] = '1'
 
 
 def _patch_vit_embeddings() -> None:
