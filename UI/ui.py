@@ -14,7 +14,7 @@ from PIL import Image
 # =============================================================================
 # Maximum time to wait for HTR API response (in seconds)
 # Large historical documents with many text lines can take 5-10+ minutes
-DEFAULT_TIMEOUT = 600  # 10 minutes
+DEFAULT_TIMEOUT = 1200  # 20 minutes
 
 # Timeout for fetching boxed images
 IMAGE_FETCH_TIMEOUT = 60  # 1 minute
@@ -124,7 +124,7 @@ def image_to_base64(path):
 
 def get_languages():
     max_retries = 10
-    retry_delay = 2
+    retry_delay = 4
     
     for attempt in range(max_retries):
         try:
@@ -263,7 +263,7 @@ def process_image(image_path, language, doc_type, rerun, alternative):
                 files={
                     "file": (os.path.basename(image_path), image_file, content_type),
                 },
-                timeout=DEFAULT_TIMEOUT,  # Use configured timeout (10 minutes)
+                timeout=DEFAULT_TIMEOUT,  # Use configured timeout
             )
 
         print(f"[DEBUG] HTR API response status: {response.status_code}")

@@ -196,7 +196,7 @@ def _patch_vit_embeddings() -> None:
         try:
             original_embeddings_forward = ViTEmbeddings.forward
 
-            def universal_patch_forward(self, pixel_values):
+            def universal_patch_forward(self, pixel_values, **kwargs):
                 return self.projection(pixel_values).flatten(2).transpose(1, 2)
 
             def universal_embeddings_forward(self, *args, **kwargs):

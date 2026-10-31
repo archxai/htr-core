@@ -1,12 +1,22 @@
+# htr-core-main/docker-compose.yaml
+# CPU-optimized docker-compose for htr-core
+# Optimized for bare metal CPU machines without GPU
+
 services:
 
   htr-api:
-    image: archxai/htr-core:latest
-    container_name: htr-api
-
     build:
       context: .
       dockerfile: Dockerfile
+    container_name: htr-api
+
+    volumes:
+      # HuggingFace model caches - Persisted on host
+      - ./hf_cache:/root/.cache/huggingface
+      # Mount test files
+      - ./testfiles:/app/testfiles
+      # Output directory
+      - ./output:/app/output
 
     ports:
       - "8081:8081"
@@ -15,17 +25,19 @@ services:
       - ./htr_core/.env
 
     environment:
+      # Force CPU-only execution
+      CUDA_VISIBLE_DEVICES: ""
+      
+      # HuggingFace cache configuration
       HF_HOME: ${HF_HOME:-/root/.cache/huggingface}
       HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
       HTR_LANGUAGES_FILE: /app/languages.json
 
-      # Store materialized ONNX files as real files.
-      # This avoids Hugging Face symlink / ONNX external-data path issues.
+      # Store materialized ONNX files as real files in the persisted cache
       ARCHXAI_ONNX_MATERIALIZED_DIR: /root/.cache/huggingface/materialized_onnx
 
-    volumes:
-      - ./testfiles:/app/testfiles
-      - ./htr_models:/root/.cache/huggingface
+        # Logging
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
     networks:
       - archxai-internal
@@ -39,100 +51,87 @@ services:
         condition: service_healthy
 
 
-  htr-ui:
-    image: archxai/htr-core:latest
-    container_name: htr-ui
+    # Restart policy
+    restart: unless-stopped
 
+    # Health check
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/health', timeout=5)"]
+      interval: 30s
+      timeout: 30s
+      retries: 5
+      start_period: 180s
+
+
+  htr-ui:
     build:
       context: .
       dockerfile: Dockerfile
+    container_name: htr-ui
 
     ports:
       - "7860:7860"
 
     environment:
+      # Force CPU-only execution
+      CUDA_VISIBLE_DEVICES: ""
+      
+      # API configuration
       API_BASE_URL: http://htr-api:8081
       CYRILLIC_API_URL: http://cyrillic-recognition-api:8091
 
     volumes:
-      - ./UI:/app/UI
+      - ./output:/app/output
 
     networks:
       - archxai-internal
+
+    command:
+      - python
+      - UI/ui.py
 
     depends_on:
       - htr-api
 
-    command:
-      - python
-      - -m
-      - gradio
-      - UI/ui.py
-
-
-  htr-cli:
-    image: archxai/htr-core:latest
-    container_name: htr-cli-batch
-
-    build:
-      context: .
-      dockerfile: Dockerfile
-
-    env_file:
-      - ./htr_core/.env
-
-    environment:
-      HF_HOME: ${HF_HOME:-/root/.cache/huggingface}
-      HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
-      HTR_LANGUAGES_FILE: /app/languages.json
-
-      # Same ONNX workaround as htr-api
-      ARCHXAI_ONNX_MATERIALIZED_DIR: /root/.cache/huggingface/materialized_onnx
-
-    volumes:
-      - ./images:/images:ro
-      - ./htr_models:/root/.cache/huggingface
-
-    networks:
-      - archxai-internal
-
-    command:
-      - python
-      - cli.py
-      - /images
-      - --lang
-      - finnish
-
-    profiles:
-      - batch
-
+    # Restart policy
+    restart: unless-stopped
 
   cyrillic-recognition-api:
-    image: archxai/cyrillic-recognition:latest
-    container_name: cyrillic-recognition-api
-
     build:
       context: ./cyrillic-recognition
       dockerfile: Dockerfile
-
-    environment:
-      MODEL_ID: Kansallisarkisto/cyrillic-large-handwritten-onnx
-      MODEL_REVISION: main
-      EXECUTION_PROVIDER: ${CYRILLIC_EXECUTION_PROVIDER:-CPUExecutionProvider}
-      BATCH_SIZE: ${CYRILLIC_BATCH_SIZE:-10}
-      MAX_NEW_TOKENS: ${CYRILLIC_MAX_NEW_TOKENS:-128}
-      NUM_BEAMS: ${CYRILLIC_NUM_BEAMS:-1}
-      HF_HOME: /root/.cache/huggingface
+    container_name: cyrillic-recognition-api
 
     volumes:
-      - ./cyrillic_models:/root/.cache/huggingface
+      # HuggingFace models cache (PERSISTED)
+      - ./cyrillic_cache:/root/.cache/huggingface
 
+    ports:
+      - "8091:8091"
+
+    environment:
+      # Force CPU-only execution
+      CUDA_VISIBLE_DEVICES: ""
+      
+      # HuggingFace cache
+      HF_HOME: /root/.cache/huggingface
+  
     networks:
       - archxai-internal
 
+    # Health check - waits for service to be ready
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8091/health', timeout=5)"]
+      interval: 30s
+      timeout: 30s
+      retries: 10
+      start_period: 300s
+
+    # Restart policy
     restart: unless-stopped
 
-
+  
 networks:
   archxai-internal:
     external: true
+    name: archxai-internal

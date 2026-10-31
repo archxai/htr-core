@@ -26,18 +26,67 @@ _LOCK = Lock()
 
 
 class HTRStandaloneProcessor:
-    def __init__(self, language: str, device: Optional[str] = None, mode='Balanced'):
+    def __init__(
+        self,
+        language: str,
+        device: Optional[str] = None,
+        mode='Balanced',
+    ):
         self.language = language.lower()
-        self.spec = get_language_config(language)
-        self.device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+
+        self.spec = get_language_config(
+            language
+        )
+
+        # Force CPU if CUDA is not available
+        # or explicitly requested
+        if device is None:
+            self.device = 'cpu'
+        else:
+            self.device = device
+
         self.mode = mode
-        self.threshold = {'Fast': .18, 'Balanced': .15, 'Accurate': .12}.get(mode, .15)
-        
+
+        self.threshold = {
+            'Fast': .18,
+            'Balanced': .15,
+            'Accurate': .12,
+        }.get(
+            mode,
+            .15,
+        )
+
+        # Optimize CPU threads
         if self.device == 'cpu':
-            torch.set_num_threads(min(32, os.cpu_count() or 1))
-        
-        self.segmenter = self._segmenter()
-        self.recognizer = create_backend(self.spec, self.device)
+            cpu_count = (
+                os.cpu_count()
+                or 4
+            )
+
+            torch.set_num_threads(
+                min(
+                    32,
+                    cpu_count,
+                )
+            )
+
+        # Create recognition backend from languages.json.
+        #
+        # local-pytorch -> PyTorch backend
+        # local-onnx    -> local ONNX backend
+        # remote-onnx   -> remote recognition service
+        self.recognizer = create_backend(
+            self.spec,
+            self.device,
+        )
+
+        logger.info(
+            "Recognition backend initialized "
+            "for language=%s backend=%s repo=%s",
+            self.language,
+            self.spec.get("backend"),
+            self.spec.get("repo"),
+        )
     
     def _segmenter(self):
         key = f'{self.device}:{self.threshold}'
@@ -62,7 +111,7 @@ class HTRStandaloneProcessor:
         
         # Time detection
         d0 = time.perf_counter()
-        seg_result = self.segmenter.get_segmentation(arr)
+        seg_result = self._segmenter().get_segmentation(arr)
         d1 = time.perf_counter()
         
         if seg_result is None:

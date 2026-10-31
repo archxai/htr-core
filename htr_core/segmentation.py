@@ -39,8 +39,6 @@ _ordering = GraphBasedOrdering(text_direction="lr")
 
 
 class SegmentImage:
-    """Document image segmentation wrapper for RF-DETR model."""
-
     def __init__(
         self,
         model_path: str,
@@ -55,7 +53,7 @@ class SegmentImage:
         class_id_region: int = CLASS_ID_REGION,
         class_id_line: int = CLASS_ID_LINE_UPRIGHT,
         min_polygon_points: int = 3,
-        device: str = "cuda:0",
+        device: str = "cpu",  # Changed from "cuda:0" to "cpu"
     ):
         self.model_path = model_path
         self.max_size = max_size
