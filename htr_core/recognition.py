@@ -640,8 +640,7 @@ class TextRecognitionPyTorch:
         _patch_vit_embeddings()
         self._load_model()
 
-    def _load_model(self) -> None:
-        """Load TrOCR processor and model."""
+    def _load_model(self) -> None:       
         logger.info(
             "Loading PyTorch recognition model from %s...",
             self.model_path,
@@ -708,8 +707,8 @@ class TextRecognitionPyTorch:
 
         if not stripped_text:
             return "", 0.0
-
-        eos_token_id = self.model.config.eos_token_id
+        
+        eos_token_id = self.processor.tokenizer.eos_token_id
         token_probs = []
 
         for index in range(
@@ -765,8 +764,8 @@ class TextRecognitionPyTorch:
                 if not stripped_text:
                     results.append(("", 0.0))
                     continue
-
-                eos_token_id = self.model.config.eos_token_id
+              
+                eos_token_id = self.processor.tokenizer.eos_token_id
                 token_probs = []
 
                 for score_index in range(

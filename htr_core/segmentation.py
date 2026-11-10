@@ -55,7 +55,7 @@ class SegmentImage:
         class_id_region: int = CLASS_ID_REGION,
         class_id_line: int = CLASS_ID_LINE_UPRIGHT,
         min_polygon_points: int = 3,
-        device: str = "cuda:0",
+        device: str = "cuda",
     ):
         self.model_path = model_path
         self.max_size = max_size
