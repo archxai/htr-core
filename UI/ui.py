@@ -123,8 +123,8 @@ def image_to_base64(path):
 
 
 def get_languages():
-    max_retries = 10
-    retry_delay = 2
+    max_retries = 12
+    retry_delay = 5
     
     for attempt in range(max_retries):
         try:

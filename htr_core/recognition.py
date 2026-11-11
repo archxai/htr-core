@@ -29,6 +29,7 @@ from transformers.models.vit.modeling_vit import (
 )
 
 from .config import ONNX_THREADS, HTR_BATCH_SIZE
+from . import gpu
 
 
 logger = logging.getLogger("htr_core.recognition")
@@ -182,6 +183,54 @@ def _materialize_onnx_model(model_path: str) -> str:
 os.environ['ONNXRUNTIME_ALLOW_EXTERNAL_DATA'] = '1'
 
 
+def _resolve_onnx_providers(device: str) -> list:
+    """
+    Build the ONNX Runtime provider list for a given device.
+
+    Keeps CPUExecutionProvider as a universal fallback so inference never
+    hard-fails on missing accelerators (works on CPU, NVIDIA CUDA, AMD ROCm,
+    and DirectML-capable runtimes).
+
+    Order matters: the first available provider wins, so the accelerator is
+    tried before CPU.
+    """
+    import onnxruntime
+
+    available = onnxruntime.get_available_providers()
+    providers: list = []
+
+    forced = os.getenv("ARCHXAI_ONNX_PROVIDERS", "").strip()
+    if forced:
+        # Explicit override wins entirely (space/comma separated).
+        providers = [p.strip() for p in forced.replace(",", " ").split() if p.strip()]
+    elif device == "cpu":
+        providers = ["CPUExecutionProvider"]
+    elif device in ("directml", "dml"):
+            providers = [
+            p for p in ["DmlExecutionProvider", "CPUExecutionProvider"]
+            if p in available
+            ]
+    elif device.startswith("rocm"):
+        # ROCm exposes ROCmExecutionProvider in recent ONNX Runtime builds.
+        providers = [
+            p for p in ["ROCMExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+            if p in available
+        ]
+    else:
+        # Default GPU-first policy for cuda / cuda:N / auto-detected GPU.
+        providers = [
+            p for p in ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            if p in available
+        ]
+
+    # CPUExecutionProvider is always appended as a last-resort fallback.
+    if "CPUExecutionProvider" not in providers and "CPUExecutionProvider" in available:
+        providers.append("CPUExecutionProvider")
+
+    logger.info("Resolved ONNX providers for device=%s: %s", device, providers)
+    return providers
+
+
 def _patch_vit_embeddings() -> None:
     """
     Apply ViT embedding patches for custom image size support.
@@ -192,7 +241,6 @@ def _patch_vit_embeddings() -> None:
     with _PATCH_LOCK:
         if _PATCH_APPLIED:
             return
-
         try:
             original_embeddings_forward = ViTEmbeddings.forward
 
@@ -402,7 +450,7 @@ def _load_onnx_model(
         fallback_options = _create_onnx_session_options(
             enable_optimizations=False
         )
-        return onnxruntime.InferenceSession(
+        return onnxruntime.Innxruntime.InferenceSession(
             safe_model_path,
             sess_options=fallback_options,
             providers=requested_providers,
@@ -473,17 +521,7 @@ class TextRecognitionONNX:
                 "ONNX Runtime is not installed in the HTR API container."
             ) from exc
 
-        providers = ["CPUExecutionProvider"]
-
-        if (
-            self.device == "cuda"
-            and torch.cuda.is_available()
-            and "CUDAExecutionProvider" in available_providers
-        ):
-            providers = [
-                "CUDAExecutionProvider",
-                "CPUExecutionProvider",
-            ]
+        providers = _resolve_onnx_providers(self.device)
 
         self.providers = providers
 
@@ -599,7 +637,6 @@ class TextRecognitionONNX:
         """Recognize multiple line images sequentially with ONNX."""
         if not images:
             return []
-
         return [self.recognize_single_line(image) for image in images]
 
     def get_model_metadata(self) -> Dict[str, Any]:
@@ -668,9 +705,11 @@ class TextRecognitionPyTorch:
             IMG_WIDTH,
         )
 
+        # torch ei ymmärrä 'directml'/'rocm' -merkkijonoja; normalisoi.
+        self.torch_device = gpu.to_torch_device(self.device)
         self.model = VisionEncoderDecoderModel.from_pretrained(
             local_path
-        ).to(self.device)
+        ).to(self.torch_device)
         self.model.eval()
 
         logger.info(
@@ -686,7 +725,7 @@ class TextRecognitionPyTorch:
         inputs = self.processor(
             [image],
             return_tensors="pt",
-        ).pixel_values.to(self.device)
+        ).pixel_values.to(self.torch_device)
 
         outputs = self.model.generate(
             inputs,
@@ -741,7 +780,7 @@ class TextRecognitionPyTorch:
             pixel_values = self.processor(
                 batch,
                 return_tensors="pt",
-            ).pixel_values.to(self.device)
+            ).pixel_values.to(self.torch_device)
 
             outputs = self.model.generate(
                 pixel_values,
@@ -751,192 +790,117 @@ class TextRecognitionPyTorch:
                 output_scores=True,
             )
 
-            texts = self.processor.batch_decode(
-                outputs.sequences,
-                skip_special_tokens=True,
-            )
+            generated_ids = outputs.sequences
+            scores_tuple = outputs.scores
+            eos_token_id = self.processor.tokenizer.eos_token_id
 
-            for batch_index, (generated_ids, text) in enumerate(
-                zip(outputs.sequences, texts)
-            ):
+            for i, gen_ids in enumerate(generated_ids):
+                text = self.processor.batch_decode(
+                    [gen_ids],
+                    skip_special_tokens=True,
+                )[0]
                 stripped_text = text.strip()
 
                 if not stripped_text:
                     results.append(("", 0.0))
                     continue
-              
-                eos_token_id = self.processor.tokenizer.eos_token_id
-                token_probs = []
 
-                for score_index in range(
-                    min(len(outputs.scores), len(generated_ids) - 1)
-                ):
-                    token_id = generated_ids[score_index + 1]
+                token_probs = []
+                for idx in range(min(len(scores_tuple), len(gen_ids) - 1)):
+                    token_id = gen_ids[idx + 1]
                     if token_id == eos_token_id:
                         break
-
-                    logits = outputs.scores[score_index][batch_index]
-                    probability = F.softmax(
-                        logits,
-                        dim=-1,
-                    )[token_id].item()
+                    logits = scores_tuple[idx][i]
+                    probability = F.softmax(logits, dim=-1)[token_id].item()
                     token_probs.append(probability)
 
-                confidence = (
-                    float(np.mean(token_probs))
-                    if token_probs
-                    else 0.0
-                )
+                confidence = float(np.mean(token_probs)) if token_probs else 0.0
                 results.append((stripped_text, confidence))
 
         return results
-
+    
     def get_model_metadata(self) -> Dict[str, Any]:
-        """Get model metadata for versioning."""
-        config = self.model.config
-        architectures = getattr(config, "architectures", None) or [
-            "unknown"
-        ]
-
+        """Get model metadata."""
         return {
-            "model_id": getattr(config, "_name_or_path", "unknown"),
-            "architecture": architectures[0],
-            "transformers_version": getattr(
-                config,
-                "transformers_version",
-                "unknown",
-            ),
+            "model_id": self.model_path,
+            "architecture": "VisionEncoderDecoder (PyTorch)",
             "format": "PyTorch",
-            "version_string": (
-                f"{getattr(config, '_name_or_path', 'unknown')}@"
-                f"{getattr(config, 'transformers_version', 'unknown')}"
-            ),
-            "batch_support": True,
+            "version_string": f"{self.model_path}@pytorch",
+            "device": str(self.torch_device),
         }
 
 
 # =============================================================================
-# Unified TextRecognition
+# Unified TextRecognition (wrapper for backends)
 # =============================================================================
 
 class TextRecognition:
-    """Unified text recognition with PyTorch/ONNX backend selection."""
-
+    """
+    Unified text recognition interface that wraps ONNX and PyTorch backends.
+    
+    Args:
+        repo: HuggingFace model repository ID
+        device: Device to use ('cpu', 'cuda', 'cuda:0', etc.)
+        force_backend: Force specific backend ('onnx' or 'pytorch')
+    """
+    
     def __init__(
         self,
-        model_path: str,
+        repo: str,
         device: str = "cpu",
-        batch_size: int = 1,
         force_backend: Optional[str] = None,
     ):
-        self.model_path = model_path
+        self.repo = repo
         self.device = device
-        self.batch_size = batch_size
-        self.backend = None
-        self._recognizer = None
-
-        self._select_backend(force_backend)
-        self._load_model()
-
-    def _select_backend(
-        self,
-        force_backend: Optional[str] = None,
-    ) -> None:
-        """Select PyTorch or ONNX backend based on model/config."""
-        if force_backend:
-            selected_backend = force_backend.lower()
-            if selected_backend not in {"pytorch", "onnx"}:
-                raise ValueError(
-                    "force_backend must be either 'pytorch' or 'onnx', "
-                    f"got: {force_backend}"
-                )
-
-            self.backend = selected_backend
-            logger.info("Forcing backend: %s", self.backend)
-            return
-
-        try:
-            from .config import is_onnx_model, get_repo_for_language
-
-            if "onnx" in self.model_path.lower():
-                self.backend = "onnx"
-                logger.info(
-                    "Auto-detected ONNX model from path: %s",
-                    self.model_path,
-                )
-                return
-
-            for lang_key in [
-                "finnish",
-                "swedish",
-                "estonian",
-                "latvian",
-            ]:
-                if get_repo_for_language(lang_key) == self.model_path:
-                    if is_onnx_model(lang_key):
-                        self.backend = "onnx"
-                        logger.info(
-                            "Auto-detected ONNX model for %s",
-                            lang_key,
-                        )
-                    else:
-                        self.backend = "pytorch"
-                        logger.info(
-                            "Auto-detected PyTorch model for %s",
-                            lang_key,
-                        )
-                    return
-        except (ImportError, KeyError, ValueError, TypeError) as exc:
-            logger.debug(
-                "Could not determine backend from configuration: %s",
-                exc,
-            )
-
-        self.backend = "pytorch"
-        logger.info("Using default PyTorch backend")
-
-    def _load_model(self) -> None:
-        """Load the selected recognition model."""
-        if self.backend == "onnx":
-            self._recognizer = TextRecognitionONNX(
-                model_path=self.model_path,
-                device=self.device,
-                batch_size=self.batch_size,
-            )
+        self.force_backend = force_backend
+        self._backend = None
+        self._backend_type = None
+        
+        self._init_backend()
+    
+    def _init_backend(self) -> None:
+        """Initialize the appropriate backend based on force_backend or availability."""
+        if self.force_backend == "onnx":
+            self._backend = TextRecognitionONNX(self.repo, device=self.device)
+            self._backend_type = "onnx"
+        elif self.force_backend == "pytorch":
+            self._backend = TextRecognitionPyTorch(self.repo, device=self.device)
+            self._backend_type = "pytorch"
         else:
-            self._recognizer = TextRecognitionPyTorch(
-                model_path=self.model_path,
-                device=self.device,
-                batch_size=self.batch_size,
-            )
-
+            # Try ONNX first, fall back to PyTorch
+            try:
+                self._backend = TextRecognitionONNX(self.repo, device=self.device)
+                self._backend_type = "onnx"
+            except Exception as onnx_error:
+                logger.warning(
+                    "ONNX backend failed (%s), falling back to PyTorch",
+                    onnx_error,
+                )
+                self._backend = TextRecognitionPyTorch(self.repo, device=self.device)
+                self._backend_type = "pytorch"
+        
         logger.info(
-            "TextRecognition initialized | Backend: %s | Device: %s",
-            self.backend,
+            "TextRecognition initialized with %s backend | repo=%s | device=%s",
+            self._backend_type,
+            self.repo,
             self.device,
         )
-
-    def recognize_single_line(
-        self,
-        image: Image.Image,
-    ) -> Tuple[str, float]:
-        """Recognize text from a single line image."""
-        return self._recognizer.recognize_single_line(image)
 
     def recognize_batch(
         self,
         images: List[Image.Image],
     ) -> List[Tuple[str, float]]:
-        """Recognize text from a batch of line images."""
-        return self._recognizer.recognize_batch(images)
-
+        """Recognize multiple line images."""
+        return self._backend.recognize_batch(images)
+    
+    def recognize_single_line(
+        self,
+        image: Image.Image,
+    ) -> Tuple[str, float]:
+        """Recognize a single line image."""
+        return self._backend.recognize_single_line(image)
+    
     def get_model_metadata(self) -> Dict[str, Any]:
-        """Get model metadata for versioning."""
-        base_meta = self._recognizer.get_model_metadata()
-        base_meta["backend"] = self.backend
-        return base_meta
+        """Get model metadata."""
+        return self._backend.get_model_metadata()
 
-
-# Aliases for backward compatibility
-TextRecognitionPyTorchBackend = TextRecognitionPyTorch
-TextRecognitionONNXBackend = TextRecognitionONNX

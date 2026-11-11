@@ -34,6 +34,8 @@ class HTRStandaloneProcessor:
         # DYNAMINEN LAITEVALINTA
         # Jos laitetta ei ole määritetty, etsitään optimaalinen GPU tai CPU
         self.device = device or gpu.get_optimal_device()
+        # torch-kelpoinen laite (esim. 'directml' -> 'cpu', 'rocm' -> 'cuda')
+        self.torch_device = gpu.to_torch_device(self.device)
         
         self.mode = mode
         self.threshold = {'Fast': .18, 'Balanced': .15, 'Accurate': .12}.get(mode, .15)
@@ -45,7 +47,7 @@ class HTRStandaloneProcessor:
             torch.set_num_threads(min(32, os.cpu_count() or 1))
         
         self.segmenter = self._segmenter()
-        # Backend saa nyt oikean laitteen (esim. "cuda:1")
+        # Backend saa logiikan laitteen (ONNX-providers ratkeavat sen perusteella)
         self.recognizer = create_backend(self.spec, self.device)
         
         logger.info(f"HTR Processor initialized: Device={self.device}, BatchSize={self.batch_size}, Mode={self.mode}")
@@ -63,7 +65,9 @@ class HTRStandaloneProcessor:
                     str(weights),
                     max_size=768,
                     confidence_threshold=self.threshold,
-                    device=self.device
+                    # RF-DETR siirtää device:n suoraan torchille -> käytetään
+                    # torch-kelpoista arvoa ('directml' -> 'cpu', 'rocm' -> 'cuda')
+                    device=self.torch_device
                 )
             return _DET[key]
     
