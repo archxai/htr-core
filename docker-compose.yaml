@@ -105,18 +105,13 @@ services:
   cyrillic-recognition-api:
     image: archxai/cyrillic-recognition:latest
     container_name: cyrillic-recognition-api
-
     build:
       context: ./cyrillic-recognition
       dockerfile: Dockerfile
-
     environment:
-      # GPU detection: auto-detects NVIDIA/AMD/CPU at runtime
-      # Override with FORCE_PROVIDER=nvidia|amd|cpu if needed
-      FORCE_PROVIDER: ${CYRILLIC_FORCE_PROVIDER:-}
-      # Legacy variable - still respected if set
-      EXECUTION_PROVIDER: ${CYRILLIC_EXECUTION_PROVIDER:-}
-      # Model configuration
+      # auto = use GPU if present in the container, else CPU.
+      # Override: EXECUTION_PROVIDER=cpu (force CPU) or cuda (force GPU).
+      EXECUTION_PROVIDER: ${CYRILLIC_EXECUTION_PROVIDER:-auto}
       MODEL_ID: Kansallisarkisto/cyrillic-large-handwritten-onnx
       MODEL_REVISION: main
       BATCH_SIZE: ${CYRILLIC_BATCH_SIZE:-10}
@@ -125,23 +120,15 @@ services:
       HF_HOME: /root/.cache/huggingface
       PORT: 8091
       WORKERS: 1
-
-    # GPU support:
-    # - NVIDIA: Install nvidia-container-toolkit, then add: runtime: nvidia
-    # - AMD: Ensure ROCm is installed on host
-    # - CPU: Works automatically (entrypoint.sh handles detection)
-
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8091/health', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 5
-      start_period: 120s  # Increased for GPU detection at startup
-  
+      start_period: 120s
     networks:
       - archxai-internal
-
-    restart: unless-stopped
+    #restart: unless-stopped
 
 
 networks:

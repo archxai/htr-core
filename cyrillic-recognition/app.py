@@ -30,10 +30,7 @@ MODEL_ID = os.getenv(
     "Kansallisarkisto/cyrillic-large-handwritten-onnx",
 )
 MODEL_REVISION = os.getenv("MODEL_REVISION", "main")
-REQUESTED_PROVIDER = os.getenv(
-    "EXECUTION_PROVIDER",
-    "CUDAExecutionProvider",
-)
+REQUESTED_PROVIDER = os.getenv("EXECUTION_PROVIDER", "auto")
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "10"))
 MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "128"))
 NUM_BEAMS = int(os.getenv("NUM_BEAMS", "1"))
@@ -120,23 +117,36 @@ class CyrillicRecognitionEngine:
     @staticmethod
     def _select_provider(requested_provider: str) -> str:
         available = ort.get_available_providers()
+        logger.info("Available ONNX Runtime providers: %s", available)
 
-        if requested_provider in available:
-            return requested_provider
+        # --- explicit overrides ---
+        override = requested_provider.strip().lower()
 
-        if "CPUExecutionProvider" in available:
-            logger.warning(
-                "Requested provider %s is unavailable; falling back to "
-                "CPUExecutionProvider",
-                requested_provider,
-            )
+        if override in ("cpu", "force-cpu", "forcecpu"):
+            if "CPUExecutionProvider" not in available:
+                raise RuntimeError("CPUExecutionProvider not available")
+            logger.info("Provider forced to CPU via EXECUTION_PROVIDER")
             return "CPUExecutionProvider"
 
-        raise RuntimeError(
-            "Neither the requested ONNX Runtime provider nor "
-            "CPUExecutionProvider is available. "
-            f"Available providers: {available}"
-        )
+        if override in ("cuda", "gpu", "nvidia", "force-gpu", "forcegpu"):
+            for gpu_prov in ("CUDAExecutionProvider", "ROCmExecutionProvider", "DirectMLExecutionProvider"):
+                if gpu_prov in available:
+                    logger.info("Provider forced to %s via EXECUTION_PROVIDER", gpu_prov)
+                    return gpu_prov
+            raise RuntimeError("Requested GPU provider unavailable")
+
+        # --- auto-detect (default) ---
+        # Prefer a GPU provider if one exists, otherwise CPU.
+        for gpu_prov in ("CUDAExecutionProvider", "ROCmExecutionProvider", "DirectMLExecutionProvider"):
+            if gpu_prov in available:
+                logger.info("GPU provider %s detected; using GPU (VRAM)", gpu_prov)
+                return gpu_prov
+
+        if "CPUExecutionProvider" in available:
+            logger.info("No GPU provider found; using CPUExecutionProvider")
+            return "CPUExecutionProvider"
+
+        raise RuntimeError(f"No usable ONNX Runtime provider available. Available: {available}")
 
     def recognize(self, images: Sequence[Image.Image]) -> list[dict[str, Any]]:
         if self.processor is None or self.model is None:
