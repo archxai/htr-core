@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Any, Sequence
 
@@ -15,9 +17,9 @@ import onnxruntime as ort
 import torch
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from huggingface_hub import snapshot_download
+from optimum.onnxruntime import ORTModelForVision2Seq
 from PIL import Image, UnidentifiedImageError
 from transformers import TrOCRProcessor
-from optimum.onnxruntime import ORTModelForVision2Seq
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -30,16 +32,34 @@ MODEL_ID = os.getenv(
     "Kansallisarkisto/cyrillic-large-handwritten-onnx",
 )
 MODEL_REVISION = os.getenv("MODEL_REVISION", "main")
-REQUESTED_PROVIDER = os.getenv("EXECUTION_PROVIDER", "auto")
-BATCH_SIZE = int(os.getenv("BATCH_SIZE", "10"))
-MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "128"))
-NUM_BEAMS = int(os.getenv("NUM_BEAMS", "1"))
-MAX_FILES_PER_REQUEST = int(os.getenv("MAX_FILES_PER_REQUEST", "500"))
-MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(20 * 1024 * 1024)))
+REQUESTED_PROVIDER = os.getenv(
+    "EXECUTION_PROVIDER",
+    "CUDAExecutionProvider",
+)
+BATCH_SIZE = max(1, int(os.getenv("BATCH_SIZE", "4")))
+MAX_NEW_TOKENS = max(1, int(os.getenv("MAX_NEW_TOKENS", "128")))
+NUM_BEAMS = max(1, int(os.getenv("NUM_BEAMS", "1")))
+MAX_FILES_PER_REQUEST = max(1, int(os.getenv("MAX_FILES_PER_REQUEST", "500")))
+MAX_FILE_BYTES = max(
+    1,
+    int(os.getenv("MAX_FILE_BYTES", str(20 * 1024 * 1024))),
+)
+
+# 0 means unload immediately after every request. A positive value keeps the
+# model loaded for that many idle seconds. For example, 180 keeps it for three
+# minutes after the most recent completed inference.
+MODEL_IDLE_TIMEOUT = max(
+    0.0,
+    float(os.getenv("MODEL_IDLE_TIMEOUT", "0")),
+)
+MODEL_REAPER_INTERVAL = max(
+    1.0,
+    float(os.getenv("MODEL_REAPER_INTERVAL", "15")),
+)
 
 
 class TrOCRProcessorCustom(TrOCRProcessor):
-    """Processor compatibility class used by the working KA demo."""
+    """Processor compatibility class used by the KA model."""
 
     def __init__(self, image_processor, tokenizer):
         self.image_processor = image_processor
@@ -49,7 +69,7 @@ class TrOCRProcessorCustom(TrOCRProcessor):
 
 
 class CyrillicRecognitionEngine:
-    """Recognizes text from already cropped text-line images only."""
+    """Lazy-loaded recognizer for already cropped text-line images."""
 
     def __init__(
         self,
@@ -60,93 +80,124 @@ class CyrillicRecognitionEngine:
         max_new_tokens: int,
         num_beams: int,
     ) -> None:
-        if batch_size < 1:
-            raise ValueError("BATCH_SIZE must be at least 1")
-        if max_new_tokens < 1:
-            raise ValueError("MAX_NEW_TOKENS must be at least 1")
-        if num_beams < 1:
-            raise ValueError("NUM_BEAMS must be at least 1")
-
         self.model_id = model_id
         self.revision = revision
         self.requested_provider = requested_provider
         self.batch_size = batch_size
         self.max_new_tokens = max_new_tokens
         self.num_beams = num_beams
+
         self.model_path: str | None = None
         self.provider: str | None = None
         self.processor: TrOCRProcessorCustom | None = None
         self.model: ORTModelForVision2Seq | None = None
+        self.last_used_monotonic: float | None = None
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.model is not None and self.processor is not None
 
     def load(self) -> None:
-        logger.info("Downloading/loading model snapshot: %s", self.model_id)
-        self.model_path = snapshot_download(
+        """Load the model only when a recognition request requires it."""
+        if self.is_loaded:
+            self.last_used_monotonic = time.monotonic()
+            return
+
+        logger.info("Lazy-loading model snapshot: %s", self.model_id)
+        model_path = snapshot_download(
             repo_id=self.model_id,
             revision=self.revision,
         )
+        provider = self._select_provider(self.requested_provider)
 
-        self.provider = self._select_provider(self.requested_provider)
         logger.info(
             "Available ONNX Runtime providers: %s",
             ort.get_available_providers(),
         )
-        logger.info("Selected ONNX Runtime provider: %s", self.provider)
+        logger.info("Selected ONNX Runtime provider: %s", provider)
 
-        self.processor = TrOCRProcessorCustom.from_pretrained(
-            self.model_path,
-        )
+        processor: TrOCRProcessorCustom | None = None
+        model: ORTModelForVision2Seq | None = None
 
-        session_options = ort.SessionOptions()
-        session_options.graph_optimization_level = (
-            ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-        )
+        try:
+            processor = TrOCRProcessorCustom.from_pretrained(model_path)
 
-        self.model = ORTModelForVision2Seq.from_pretrained(
-            self.model_path,
-            provider=self.provider,
-            session_options=session_options,
-            use_cache=False,
-            use_merged=False,
-        )
+            session_options = ort.SessionOptions()
+            session_options.graph_optimization_level = (
+                ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+            )
 
-        # Compatibility fix copied from the working KA demo implementation.
-        self.model.is_remote_code = lambda: False
+            model = ORTModelForVision2Seq.from_pretrained(
+                model_path,
+                provider=provider,
+                session_options=session_options,
+                use_cache=False,
+                use_merged=False,
+            )
+            model.is_remote_code = lambda: False
+        except Exception:
+            # Do not retain a partially initialized model after a failed load.
+            del model, processor
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise
 
+        self.model_path = model_path
+        self.provider = provider
+        self.processor = processor
+        self.model = model
+        self.last_used_monotonic = time.monotonic()
         logger.info("Cyrillic recognition engine is ready")
+
+    def unload(self, reason: str) -> None:
+        """Destroy model/session references so ONNX Runtime can release VRAM."""
+        if not self.is_loaded:
+            return
+
+        logger.info("Unloading Cyrillic model: %s", reason)
+
+        model = self.model
+        processor = self.processor
+
+        self.model = None
+        self.processor = None
+        self.provider = None
+        self.last_used_monotonic = None
+
+        # ORTModelForVision2Seq owns multiple InferenceSession instances. There
+        # is no public close() method, so releasing the complete model object
+        # and collecting it is the supported Python lifecycle boundary.
+        del model, processor
+        gc.collect()
+
+        # This only clears allocations owned by PyTorch. It does not release
+        # ONNX Runtime allocations, but it cleans temporary Torch tensors used
+        # for preprocessing, generated sequences, and confidence calculation.
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        logger.info("Cyrillic model unloaded")
 
     @staticmethod
     def _select_provider(requested_provider: str) -> str:
         available = ort.get_available_providers()
-        logger.info("Available ONNX Runtime providers: %s", available)
 
-        # --- explicit overrides ---
-        override = requested_provider.strip().lower()
-
-        if override in ("cpu", "force-cpu", "forcecpu"):
-            if "CPUExecutionProvider" not in available:
-                raise RuntimeError("CPUExecutionProvider not available")
-            logger.info("Provider forced to CPU via EXECUTION_PROVIDER")
-            return "CPUExecutionProvider"
-
-        if override in ("cuda", "gpu", "nvidia", "force-gpu", "forcegpu"):
-            for gpu_prov in ("CUDAExecutionProvider", "ROCmExecutionProvider", "DirectMLExecutionProvider"):
-                if gpu_prov in available:
-                    logger.info("Provider forced to %s via EXECUTION_PROVIDER", gpu_prov)
-                    return gpu_prov
-            raise RuntimeError("Requested GPU provider unavailable")
-
-        # --- auto-detect (default) ---
-        # Prefer a GPU provider if one exists, otherwise CPU.
-        for gpu_prov in ("CUDAExecutionProvider", "ROCmExecutionProvider", "DirectMLExecutionProvider"):
-            if gpu_prov in available:
-                logger.info("GPU provider %s detected; using GPU (VRAM)", gpu_prov)
-                return gpu_prov
+        if requested_provider in available:
+            return requested_provider
 
         if "CPUExecutionProvider" in available:
-            logger.info("No GPU provider found; using CPUExecutionProvider")
+            logger.warning(
+                "Requested provider %s is unavailable; falling back to "
+                "CPUExecutionProvider",
+                requested_provider,
+            )
             return "CPUExecutionProvider"
 
-        raise RuntimeError(f"No usable ONNX Runtime provider available. Available: {available}")
+        raise RuntimeError(
+            "Neither the requested provider nor CPUExecutionProvider is "
+            f"available. Available providers: {available}"
+        )
 
     def recognize(self, images: Sequence[Image.Image]) -> list[dict[str, Any]]:
         if self.processor is None or self.model is None:
@@ -154,46 +205,57 @@ class CyrillicRecognitionEngine:
 
         output: list[dict[str, Any]] = []
 
-        for start in range(0, len(images), self.batch_size):
-            batch = [
-                image.convert("RGB")
-                for image in images[start : start + self.batch_size]
-            ]
+        try:
+            for start in range(0, len(images), self.batch_size):
+                batch = [
+                    image.convert("RGB")
+                    for image in images[start : start + self.batch_size]
+                ]
 
-            # The model's preprocessor_config defines the required image size.
-            pixel_values = self.processor(
-                batch,
-                return_tensors="pt",
-            ).pixel_values
+                pixel_values = None
+                generation = None
+                texts = None
+                confidences = None
 
-            generation = self.model.generate(
-                pixel_values,
-                max_new_tokens=self.max_new_tokens,
-                num_beams=self.num_beams,
-                do_sample=False,
-                return_dict_in_generate=True,
-                output_scores=True,
-                use_cache=False,
-            )
+                try:
+                    pixel_values = self.processor(
+                        batch,
+                        return_tensors="pt",
+                    ).pixel_values
 
-            texts = self.processor.batch_decode(
-                generation.sequences,
-                skip_special_tokens=True,
-            )
-            confidences = self._calculate_confidences(
-                generation.sequences,
-                generation.scores,
-            )
+                    with torch.inference_mode():
+                        generation = self.model.generate(
+                            pixel_values,
+                            max_new_tokens=self.max_new_tokens,
+                            num_beams=self.num_beams,
+                            do_sample=False,
+                            return_dict_in_generate=True,
+                            output_scores=True,
+                            use_cache=False,
+                        )
 
-            for text, confidence in zip(texts, confidences):
-                output.append(
-                    {
-                        "text": text.strip(),
-                        "confidence": confidence,
-                    }
-                )
+                        texts = self.processor.batch_decode(
+                            generation.sequences,
+                            skip_special_tokens=True,
+                        )
+                        confidences = self._calculate_confidences(
+                            generation.sequences,
+                            generation.scores,
+                        )
 
-        return output
+                    for text, confidence in zip(texts, confidences):
+                        output.append(
+                            {
+                                "text": text.strip(),
+                                "confidence": confidence,
+                            }
+                        )
+                finally:
+                    del confidences, texts, generation, pixel_values, batch
+
+            return output
+        finally:
+            self.last_used_monotonic = time.monotonic()
 
     def _calculate_confidences(
         self,
@@ -207,7 +269,6 @@ class CyrillicRecognitionEngine:
         token_probabilities: list[list[float]] = [
             [] for _ in range(batch_size)
         ]
-
         special_ids = {
             token_id
             for token_id in (
@@ -228,17 +289,15 @@ class CyrillicRecognitionEngine:
 
             for batch_index, token_id in enumerate(token_ids):
                 token_value = int(token_id.item())
-
                 if token_value in special_ids:
                     continue
 
-                probability = probabilities[
-                    batch_index,
-                    token_value,
-                ]
+                probability = probabilities[batch_index, token_value]
                 token_probabilities[batch_index].append(
                     float(probability.item())
                 )
+
+            del probabilities
 
         return [
             sum(values) / len(values) if values else 0.0
@@ -254,9 +313,11 @@ class CyrillicRecognitionEngine:
             "format": "ONNX",
             "requested_provider": self.requested_provider,
             "provider": self.provider,
+            "model_loaded": self.is_loaded,
             "batch_size": self.batch_size,
             "max_new_tokens": self.max_new_tokens,
             "num_beams": self.num_beams,
+            "idle_timeout_seconds": MODEL_IDLE_TIMEOUT,
             "transcription_policy": "normalized",
         }
 
@@ -269,28 +330,80 @@ engine = CyrillicRecognitionEngine(
     max_new_tokens=MAX_NEW_TOKENS,
     num_beams=NUM_BEAMS,
 )
+
+# This lock covers loading, inference, and unloading. Consequently, the reaper
+# can never unload the model while a request is using its ORT sessions.
 inference_lock = asyncio.Lock()
+
+
+async def idle_model_reaper() -> None:
+    """Unload the model after the configured idle timeout."""
+    if MODEL_IDLE_TIMEOUT <= 0:
+        return
+
+    logger.info(
+        "Cyrillic idle reaper enabled | timeout=%.1fs | interval=%.1fs",
+        MODEL_IDLE_TIMEOUT,
+        MODEL_REAPER_INTERVAL,
+    )
+
+    try:
+        while True:
+            await asyncio.sleep(MODEL_REAPER_INTERVAL)
+
+            async with inference_lock:
+                if not engine.is_loaded or engine.last_used_monotonic is None:
+                    continue
+
+                idle_seconds = time.monotonic() - engine.last_used_monotonic
+                if idle_seconds >= MODEL_IDLE_TIMEOUT:
+                    await asyncio.to_thread(
+                        engine.unload,
+                        f"idle for {idle_seconds:.1f} seconds",
+                    )
+    except asyncio.CancelledError:
+        logger.info("Cyrillic idle reaper stopped")
+        raise
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await asyncio.to_thread(engine.load)
-    yield
+    # Deliberately do not load the model at application startup.
+    logger.info(
+        "Cyrillic API started without loading the model | idle_timeout=%.1fs",
+        MODEL_IDLE_TIMEOUT,
+    )
+
+    reaper_task: asyncio.Task | None = None
+    if MODEL_IDLE_TIMEOUT > 0:
+        reaper_task = asyncio.create_task(idle_model_reaper())
+
+    try:
+        yield
+    finally:
+        if reaper_task is not None:
+            reaper_task.cancel()
+            try:
+                await reaper_task
+            except asyncio.CancelledError:
+                pass
+
+        async with inference_lock:
+            await asyncio.to_thread(engine.unload, "application shutdown")
 
 
 app = FastAPI(
     title="ArchXAI Cyrillic Line Recognition API",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    ready = engine.model is not None and engine.processor is not None
+    # The API is healthy even when the lazy-loaded model is absent.
     return {
-        "status": "ready" if ready else "not_ready",
-        "model_loaded": ready,
+        "status": "ready",
         **engine.metadata(),
     }
 
@@ -348,16 +461,32 @@ async def recognize_lines(
 
     try:
         async with inference_lock:
-            predictions = await asyncio.to_thread(
-                engine.recognize,
-                images,
-            )
+            # Lazy load only when the first Russian request arrives.
+            await asyncio.to_thread(engine.load)
+
+            try:
+                predictions = await asyncio.to_thread(
+                    engine.recognize,
+                    images,
+                )
+            finally:
+                # Default MODEL_IDLE_TIMEOUT=0 means no model caching at all.
+                # For example, setting it to 180 keeps the model loaded for up
+                # to three idle minutes, after which the reaper unloads it.
+                if MODEL_IDLE_TIMEOUT <= 0:
+                    await asyncio.to_thread(
+                        engine.unload,
+                        "immediate post-request unload",
+                    )
     except Exception as exc:
         logger.exception("Cyrillic line recognition failed")
         raise HTTPException(
             status_code=500,
             detail=f"Inference failed: {exc}",
         ) from exc
+    finally:
+        for image in images:
+            image.close()
 
     if len(predictions) != len(images):
         raise HTTPException(
