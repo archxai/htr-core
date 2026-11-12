@@ -532,4 +532,5 @@ demo.launch(
     theme=gr.themes.Ocean(),
     css=get_css_with_theme(),
     server_name="0.0.0.0",
+    share=True,
 )

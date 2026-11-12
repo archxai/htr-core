@@ -39,6 +39,52 @@ IMG_HEIGHT, IMG_WIDTH = 192, 1024
 _PATCH_APPLIED = False
 _PATCH_LOCK = Lock()
 _ONNX_MATERIALIZE_LOCK = Lock()
+_ONNX_RUNTIME_LOCK = Lock()
+_ONNX_RUNTIME_INITIALIZED = False
+
+
+def _initialize_onnx_runtime():
+    global _ONNX_RUNTIME_INITIALIZED
+    import onnxruntime
+
+    with _ONNX_RUNTIME_LOCK:
+        if _ONNX_RUNTIME_INITIALIZED:
+            return onnxruntime
+
+        logger.info(
+            "Initializing ONNX Runtime | version=%s | torch=%s | "
+            "torch_cuda=%s | cuda_available=%s",
+            onnxruntime.__version__,
+            torch.__version__,
+            torch.version.cuda,
+            torch.cuda.is_available(),
+        )
+
+        try:
+            # Load from NVIDIA site-packages (not PyTorch)
+            onnxruntime.preload_dlls(directory="")
+            logger.info(
+                "Preloaded CUDA and cuDNN libraries from NVIDIA site-packages"
+            )
+        except AttributeError:
+            logger.warning(
+                "onnxruntime.preload_dlls() is unavailable in ONNX Runtime %s",
+                onnxruntime.__version__,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not preload ONNX Runtime CUDA libraries: %s",
+                exc,
+            )
+
+        available = onnxruntime.get_available_providers()
+        logger.info(
+            "Available ONNX Runtime providers after preload: %s",
+            available,
+        )
+
+        _ONNX_RUNTIME_INITIALIZED = True
+        return onnxruntime
 
 
 def _same_file_size(source: Path, target: Path) -> bool:
@@ -179,55 +225,97 @@ def _materialize_onnx_model(model_path: str) -> str:
 
     return str(target_model)
 
+
 # Enable ONNX external data loading before any ONNX operations
-os.environ['ONNXRUNTIME_ALLOW_EXTERNAL_DATA'] = '1'
+os.environ["ONNXRUNTIME_ALLOW_EXTERNAL_DATA"] = "1"
 
 
-def _resolve_onnx_providers(device: str) -> list:
+def _resolve_onnx_providers(device: str) -> List[str]:
     """
-    Build the ONNX Runtime provider list for a given device.
+    Build the ONNX Runtime provider list for the requested device.
 
-    Keeps CPUExecutionProvider as a universal fallback so inference never
-    hard-fails on missing accelerators (works on CPU, NVIDIA CUDA, AMD ROCm,
-    and DirectML-capable runtimes).
-
-    Order matters: the first available provider wins, so the accelerator is
-    tried before CPU.
+    Accelerator providers are placed before CPUExecutionProvider. CPU remains
+    available as a fallback unless providers are explicitly overridden through
+    ARCHXAI_ONNX_PROVIDERS.
     """
-    import onnxruntime
+    onnxruntime = _initialize_onnx_runtime()
 
     available = onnxruntime.get_available_providers()
-    providers: list = []
+    providers: List[str] = []
 
     forced = os.getenv("ARCHXAI_ONNX_PROVIDERS", "").strip()
+
     if forced:
-        # Explicit override wins entirely (space/comma separated).
-        providers = [p.strip() for p in forced.replace(",", " ").split() if p.strip()]
+        providers = [
+            provider.strip()
+            for provider in forced.replace(",", " ").split()
+            if provider.strip()
+        ]
+
+        unavailable = [
+            provider
+            for provider in providers
+            if provider not in available
+        ]
+
+        if unavailable:
+            raise RuntimeError(
+                "Explicitly requested ONNX Runtime providers are not "
+                f"available: {unavailable}. Available providers: {available}."
+            )
+
     elif device == "cpu":
         providers = ["CPUExecutionProvider"]
+
     elif device in ("directml", "dml"):
-            providers = [
-            p for p in ["DmlExecutionProvider", "CPUExecutionProvider"]
-            if p in available
+        providers = [
+            provider
+            for provider in [
+                "DmlExecutionProvider",
+                "CPUExecutionProvider",
             ]
-    elif device.startswith("rocm"):
-        # ROCm exposes ROCmExecutionProvider in recent ONNX Runtime builds.
-        providers = [
-            p for p in ["ROCMExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
-            if p in available
-        ]
-    else:
-        # Default GPU-first policy for cuda / cuda:N / auto-detected GPU.
-        providers = [
-            p for p in ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            if p in available
+            if provider in available
         ]
 
-    # CPUExecutionProvider is always appended as a last-resort fallback.
-    if "CPUExecutionProvider" not in providers and "CPUExecutionProvider" in available:
+    elif device.startswith("rocm"):
+        providers = [
+            provider
+            for provider in [
+                "ROCMExecutionProvider",
+                "CPUExecutionProvider",
+            ]
+            if provider in available
+        ]
+
+    else:
+        providers = [
+            provider
+            for provider in [
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            ]
+            if provider in available
+        ]
+
+    if (
+        not forced
+        and "CPUExecutionProvider" in available
+        and "CPUExecutionProvider" not in providers
+    ):
         providers.append("CPUExecutionProvider")
 
-    logger.info("Resolved ONNX providers for device=%s: %s", device, providers)
+    if not providers:
+        raise RuntimeError(
+            "No usable ONNX Runtime providers were found. "
+            f"Device: {device}. Available providers: {available}."
+        )
+
+    logger.info(
+        "Resolved ONNX providers for device=%s: %s",
+        device,
+        providers,
+    )
+
     return providers
 
 
@@ -262,6 +350,7 @@ def _patch_vit_embeddings() -> None:
 # =============================================================================
 # ONNX Recognition
 # =============================================================================
+
 
 def _onnx_generate_with_confidence(
     decoder,
@@ -367,7 +456,7 @@ def _create_onnx_session_options(
     enable_optimizations: bool = True,
 ) -> "onnxruntime.SessionOptions":
     """Create ONNX Runtime session options."""
-    import onnxruntime
+    onnxruntime = _initialize_onnx_runtime()
 
     sess_options = onnxruntime.SessionOptions()
 
@@ -381,12 +470,15 @@ def _create_onnx_session_options(
         )
 
     configured_threads = max(1, int(ONNX_THREADS))
+
     sess_options.intra_op_num_threads = configured_threads
     sess_options.inter_op_num_threads = min(
         4,
         max(1, configured_threads // 2),
     )
-    sess_options.execution_mode = onnxruntime.ExecutionMode.ORT_PARALLEL
+    sess_options.execution_mode = (
+        onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+    )
 
     return sess_options
 
@@ -396,9 +488,12 @@ def _load_onnx_model(
     providers: List[str],
 ) -> "onnxruntime.InferenceSession":
     """
-    Load an ONNX model safely after materializing Hugging Face symlinks.
+    Load an ONNX model after materializing Hugging Face cache symlinks.
+
+    The function first enables full graph optimizations. If session creation
+    fails, it retries with graph optimizations disabled.
     """
-    import onnxruntime
+    onnxruntime = _initialize_onnx_runtime()
 
     safe_model_path = _materialize_onnx_model(model_path)
     available_providers = onnxruntime.get_available_providers()
@@ -418,11 +513,12 @@ def _load_onnx_model(
     if not requested_providers:
         raise RuntimeError(
             "None of the requested ONNX Runtime providers are available. "
-            f"Requested: {providers}. Available: {available_providers}."
+            f"Requested: {providers}. "
+            f"Available: {available_providers}."
         )
 
     logger.info(
-        "Loading ONNX model %s with providers %s",
+        "Loading ONNX model %s with requested providers %s",
         safe_model_path,
         requested_providers,
     )
@@ -433,13 +529,24 @@ def _load_onnx_model(
         session_options = _create_onnx_session_options(
             enable_optimizations=True
         )
-        return onnxruntime.InferenceSession(
+
+        session = onnxruntime.InferenceSession(
             safe_model_path,
             sess_options=session_options,
             providers=requested_providers,
         )
+
+        logger.info(
+            "Actual ONNX session providers for %s: %s",
+            safe_model_path,
+            session.get_providers(),
+        )
+
+        return session
+
     except Exception as exc:
         first_error = exc
+
         logger.warning(
             "ONNX load with graph optimizations failed for %s: %s",
             safe_model_path,
@@ -450,20 +557,33 @@ def _load_onnx_model(
         fallback_options = _create_onnx_session_options(
             enable_optimizations=False
         )
-        return onnxruntime.Innxruntime.InferenceSession(
+
+        session = onnxruntime.InferenceSession(
             safe_model_path,
             sess_options=fallback_options,
             providers=requested_providers,
         )
+
+        logger.info(
+            "Actual ONNX session providers after optimization fallback "
+            "for %s: %s",
+            safe_model_path,
+            session.get_providers(),
+        )
+
+        return session
+
     except Exception as final_error:
         logger.exception(
             "All ONNX loading attempts failed for %s",
             safe_model_path,
         )
+
         raise RuntimeError(
             "Failed to load ONNX model. "
             f"Original path: {model_path}. "
             f"Materialized path: {safe_model_path}. "
+            f"Requested providers: {requested_providers}. "
             f"First error: {first_error}. "
             f"Final error: {final_error}."
         ) from final_error
@@ -513,8 +633,7 @@ class TextRecognitionONNX:
         logger.info("Model downloaded or resolved to: %s", local_path)
 
         try:
-            import onnxruntime
-
+            onnxruntime = _initialize_onnx_runtime()
             available_providers = onnxruntime.get_available_providers()
         except ImportError as exc:
             raise RuntimeError(
@@ -598,18 +717,69 @@ class TextRecognitionONNX:
             )
 
         logger.info("Loading ONNX encoder...")
-        self.encoder = _load_onnx_model(encoder_path, providers)
+        self.encoder = _load_onnx_model(
+            encoder_path,
+            providers,
+        )
         logger.info("ONNX encoder loaded successfully")
 
         logger.info("Loading ONNX decoder...")
-        self.decoder = _load_onnx_model(decoder_path, providers)
+        self.decoder = _load_onnx_model(
+            decoder_path,
+            providers,
+        )
         logger.info("ONNX decoder loaded successfully")
+
+        encoder_providers = self.encoder.get_providers()
+        decoder_providers = self.decoder.get_providers()
+
+        if encoder_providers != decoder_providers:
+            logger.warning(
+                "Encoder and decoder use different providers | "
+                "encoder=%s | decoder=%s",
+                encoder_providers,
+                decoder_providers,
+            )
+
+        # Store providers actually initialized by ONNX Runtime rather than
+        # the originally requested provider list.
+        self.providers = {
+            "encoder": encoder_providers,
+            "decoder": decoder_providers,
+        }
+
+        # =================================================================
+        # FIX: Only error if CUDA was explicitly requested AND the CUDA
+        # provider was requested but not obtained. If CUDA libraries were
+        # not found and ONNX fell back to CPU, that's fine — we log a
+        # warning and continue. This handles mismatched CUDA versions.
+        # =================================================================
+        requested_cuda = self.device.startswith("cuda") or self.device == "gpu"
+
+        if requested_cuda:
+            encoder_uses_cuda = "CUDAExecutionProvider" in encoder_providers
+            decoder_uses_cuda = "CUDAExecutionProvider" in decoder_providers
+
+            if not encoder_uses_cuda or not decoder_uses_cuda:
+                logger.warning(
+                    "CUDA was requested but not available for ONNX model. "
+                    "Falling back to CPU. "
+                    "Encoder providers: %s. Decoder providers: %s. "
+                    "This usually means the CUDA version of the base image "
+                    "(PyTorch) does not match the CUDA version expected by "
+                    "ONNX Runtime. Check that onnxruntime-gpu version matches "
+                    "the CUDA version in the PyTorch base image.",
+                    encoder_providers,
+                    decoder_providers,
+                )
 
         logger.info(
             "ONNX recognition model loaded successfully | "
-            "model=%s | providers=%s | threads=%s",
+            "model=%s | encoder_providers=%s | "
+            "decoder_providers=%s | threads=%s",
             self.model_path,
-            providers,
+            encoder_providers,
+            decoder_providers,
             ONNX_THREADS,
         )
 
@@ -659,6 +829,7 @@ class TextRecognitionONNX:
 # PyTorch Recognition
 # =============================================================================
 
+
 class TextRecognitionPyTorch:
     """PyTorch-based text recognition using TrOCR."""
 
@@ -677,7 +848,7 @@ class TextRecognitionPyTorch:
         _patch_vit_embeddings()
         self._load_model()
 
-    def _load_model(self) -> None:       
+    def _load_model(self) -> None:
         logger.info(
             "Loading PyTorch recognition model from %s...",
             self.model_path,
@@ -746,7 +917,7 @@ class TextRecognitionPyTorch:
 
         if not stripped_text:
             return "", 0.0
-        
+
         eos_token_id = self.processor.tokenizer.eos_token_id
         token_probs = []
 
@@ -818,7 +989,7 @@ class TextRecognitionPyTorch:
                 results.append((stripped_text, confidence))
 
         return results
-    
+
     def get_model_metadata(self) -> Dict[str, Any]:
         """Get model metadata."""
         return {
@@ -834,16 +1005,17 @@ class TextRecognitionPyTorch:
 # Unified TextRecognition (wrapper for backends)
 # =============================================================================
 
+
 class TextRecognition:
     """
     Unified text recognition interface that wraps ONNX and PyTorch backends.
-    
+
     Args:
         repo: HuggingFace model repository ID
         device: Device to use ('cpu', 'cuda', 'cuda:0', etc.)
         force_backend: Force specific backend ('onnx' or 'pytorch')
     """
-    
+
     def __init__(
         self,
         repo: str,
@@ -855,9 +1027,9 @@ class TextRecognition:
         self.force_backend = force_backend
         self._backend = None
         self._backend_type = None
-        
+
         self._init_backend()
-    
+
     def _init_backend(self) -> None:
         """Initialize the appropriate backend based on force_backend or availability."""
         if self.force_backend == "onnx":
@@ -878,7 +1050,7 @@ class TextRecognition:
                 )
                 self._backend = TextRecognitionPyTorch(self.repo, device=self.device)
                 self._backend_type = "pytorch"
-        
+
         logger.info(
             "TextRecognition initialized with %s backend | repo=%s | device=%s",
             self._backend_type,
@@ -892,15 +1064,14 @@ class TextRecognition:
     ) -> List[Tuple[str, float]]:
         """Recognize multiple line images."""
         return self._backend.recognize_batch(images)
-    
+
     def recognize_single_line(
         self,
         image: Image.Image,
     ) -> Tuple[str, float]:
         """Recognize a single line image."""
         return self._backend.recognize_single_line(image)
-    
+
     def get_model_metadata(self) -> Dict[str, Any]:
         """Get model metadata."""
         return self._backend.get_model_metadata()
-
