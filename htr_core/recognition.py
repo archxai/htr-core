@@ -129,6 +129,22 @@ def _get_model_cache_size() -> int:
         return len(_model_cache)
 
 
+# helper function for cache check:
+
+def _is_backend_valid(backend: Any) -> bool:
+    """Check if a backend is still valid (not closed)."""
+    if backend is None:
+        return False
+    # Check both wrapper and underlying backend
+    if hasattr(backend, '_closed'):
+        return not backend._closed
+    if hasattr(backend, '_backend') and backend._backend is not None:
+        return not getattr(backend._backend, '_closed', False)
+    return True
+
+
+# Modify _get_cached_model to validate the backend:
+
 def _get_cached_model(
     repo_id: str,
     backend_type: str,
@@ -144,6 +160,16 @@ def _get_cached_model(
             return None
 
         backend, _ = entry
+        
+        # Validate that the backend is still open and usable
+        if not _is_backend_valid(backend):
+            logger.info(
+                "Cached backend for %s is closed; removing from cache and reloading",
+                key,
+            )
+            _release_backend(backend, f"stale:{key}")
+            return None
+
         _model_cache[key] = (backend, time.time())
 
     logger.debug("Cache HIT for model: %s", key)
@@ -980,11 +1006,49 @@ class TextRecognition:
         if self._closed or self._backend is None:
             raise RuntimeError(f"TextRecognition wrapper is closed: {self.repo}")
 
+   
+
+    def _is_backend_usable(self) -> bool:
+        """Check if the backend is still usable (not closed)."""
+        if self._backend is None:
+            return False
+        # Check wrapper's _closed flag
+        if hasattr(self._backend, '_closed'):
+            return not self._backend._closed
+        # Check underlying backend's _closed flag
+        if hasattr(self._backend, '_backend') and self._backend._backend is not None:
+            underlying = self._backend._backend
+            if hasattr(underlying, '_closed'):
+                return not underlying._closed
+        # Check if model is None (another indicator of closed state)
+        if hasattr(self._backend, 'model') and self._backend.model is None:
+            return False
+        return True
+
     def recognize_batch(self, images: List[Image.Image]) -> List[Tuple[str, float]]:
+        self._ensure_open()
+        
+        # If backend was closed (e.g., by LRU eviction), reinitialize
+        if not self._is_backend_usable():
+            logger.info(
+                "Backend for %s is no longer usable; reinitializing",
+                self.repo,
+            )
+            self._init_backend()
+        
         self._ensure_open()
         return self._backend.recognize_batch(images)
 
     def recognize_single_line(self, image: Image.Image) -> Tuple[str, float]:
+        self._ensure_open()
+        
+        if not self._is_backend_usable():
+            logger.info(
+                "Backend for %s is no longer usable; reinitializing",
+                self.repo,
+            )
+            self._init_backend()
+        
         self._ensure_open()
         return self._backend.recognize_single_line(image)
 

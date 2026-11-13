@@ -27,6 +27,29 @@ logging.basicConfig(
 )
 logger = logging.getLogger("cyrillic-recognition")
 
+# Pre-load CUDA libraries for ONNX Runtime GPU support
+# This must happen before any onnxruntime operations
+try:
+    import onnxruntime as ort
+    try:
+        ort.preload_dlls(directory="")
+        logger.info("Preloaded CUDA and cuDNN libraries from NVIDIA packages")
+    except AttributeError:
+        logger.warning(
+            "onnxruntime.preload_dlls() is unavailable in ONNX Runtime %s",
+            ort.__version__,
+        )
+    except Exception as exc:
+        logger.warning("Could not preload ONNX Runtime CUDA libraries: %s", exc)
+    
+    logger.info(
+        "Available ONNX Runtime providers after preload: %s",
+        ort.get_available_providers(),
+    )
+except ImportError:
+    logger.warning("onnxruntime not available at import time")
+
+
 MODEL_ID = os.getenv(
     "MODEL_ID",
     "Kansallisarkisto/cyrillic-large-handwritten-onnx",
@@ -182,6 +205,17 @@ class CyrillicRecognitionEngine:
     @staticmethod
     def _select_provider(requested_provider: str) -> str:
         available = ort.get_available_providers()
+         # Handle "auto" - prefer CUDA if available, otherwise CPU
+        if requested_provider.lower() == "auto":
+            if "CUDAExecutionProvider" in available:
+                logger.info("Auto-selected CUDAExecutionProvider")
+                return "CUDAExecutionProvider"
+            elif "TensorrtExecutionProvider" in available:
+                logger.info("Auto-selected TensorrtExecutionProvider")
+                return "TensorrtExecutionProvider"
+            else:
+                logger.info("Auto-selected CPUExecutionProvider (no GPU providers available)")
+                return "CPUExecutionProvider"
 
         if requested_provider in available:
             return requested_provider

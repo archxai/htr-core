@@ -56,8 +56,8 @@ def get_optimal_device(required_memory_mb: int = 2048) -> str:
         if forced == "rocm":
             if torch.cuda.is_available():
                 return "cuda:0"
-            logger.warning("ARCHXAI_DEVICE=rocm mutta torch.cuda ei saatavilla; käytetään cpu")
-        return "cpu"
+            logger.warning("ARCHXAI_DEVICE=rocm mutta torch.cuda ei saatavilla; käytetään cpu")            
+            return "cpu"
         if forced in ("directml", "dml"):
             return "directml"
         return forced  # cpu, cuda, cuda:0 jne.

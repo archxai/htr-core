@@ -13,7 +13,7 @@ from huggingface_hub import hf_hub_download
 from PIL import Image
 
 from .config import DEFAULT_DETECTION_FILENAME, DEFAULT_DETECTION_REPO_ID, get_language_config, get_dynamic_batch_size
-from . import gpu # Import GPU-moduuli
+from . import gpu
 from .models import LineResult
 from .processing import crop_line_with_polygon
 from .recognition_backends import RecognitionResult, create_backend
