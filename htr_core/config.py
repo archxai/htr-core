@@ -7,100 +7,47 @@ import os
 from pathlib import Path
 from typing import Any, Dict
 
+from . import gpu # Import GPU-moduuli
 
 logger = logging.getLogger("htr_core.config")
 
-
-# =============================================================================
-# Segmentation configuration
-# =============================================================================
-
+# ... (Säilytä kaikki SEGMENTATION-asetukset ennallaan) ...
 SEGMENTATION_MAX_SIZE = 768
 SEGMENTATION_CONFIDENCE_THRESHOLD = 0.15
-
 SEGMENTATION_LINE_PERCENTAGE_THRESHOLD = 7e-05
 SEGMENTATION_REGION_PERCENTAGE_THRESHOLD = 7e-05
-
 SEGMENTATION_LINE_IOU = 0.3
 SEGMENTATION_REGION_IOU = 0.3
-
 SEGMENTATION_LINE_OVERLAP_THRESHOLD = 0.5
 SEGMENTATION_REGION_OVERLAP_THRESHOLD = 0.5
-
 SEGMENTATION_CLASS_ID_REGION = 1
 SEGMENTATION_CLASS_ID_LINE = 2
 
-
 # =============================================================================
-# Recognition configuration
-# =============================================================================
-
-RECOGNITION_BATCH_SIZE = int(
-    os.getenv(
-        "RECOGNITION_BATCH_SIZE",
-        os.getenv("HTR_BATCH_SIZE", "10"),
-    )
-)
-
-RECOGNITION_IMG_HEIGHT = int(
-    os.getenv("RECOGNITION_IMG_HEIGHT", "192")
-)
-
-RECOGNITION_IMG_WIDTH = int(
-    os.getenv("RECOGNITION_IMG_WIDTH", "1024")
-)
-
-RECOGNITION_MAX_LENGTH = int(
-    os.getenv("RECOGNITION_MAX_LENGTH", "128")
-)
-
-CONFIDENCE_RETRY_THRESHOLD = float(
-    os.getenv("CONFIDENCE_RETRY_THRESHOLD", "0.15")
-)
-
-
-# =============================================================================
-# Backward-compatible recognition settings
-#
-# recognition.py imports these names directly:
-#
-#     from .config import ONNX_THREADS, HTR_BATCH_SIZE
-#
-# Keep these aliases until recognition.py is refactored to use the newer names.
+# Recognition configuration (DYNAMIC)
 # =============================================================================
 
-HTR_BATCH_SIZE = RECOGNITION_BATCH_SIZE
+# Perusbatch-koko .env-tiedostosta
+_BASE_BATCH_SIZE = int(os.getenv("HTR_BATCH_SIZE", "10"))
 
-ONNX_THREADS = int(
-    os.getenv(
-        "ONNX_THREADS",
-        str(
-            min(
-                8,
-                max(
-                    1,
-                    os.cpu_count() or 1,
-                ),
-            )
-        ),
-    )
-)
+def get_dynamic_batch_size(device: str = "cpu") -> int:
+    """Laskee optimaalisen batch-koon laitteen muistin perusteella."""
+    return gpu.calculate_adaptive_batch_size(_BASE_BATCH_SIZE, device)
+
+# Takaisin yhteensopivuus: käytetään perusarvoa, mutta koodi kutsuu get_dynamic_batch_size()
+RECOGNITION_BATCH_SIZE = _BASE_BATCH_SIZE
+HTR_BATCH_SIZE = _BASE_BATCH_SIZE
+
+RECOGNITION_IMG_HEIGHT = int(os.getenv("RECOGNITION_IMG_HEIGHT", "192"))
+RECOGNITION_IMG_WIDTH = int(os.getenv("RECOGNITION_IMG_WIDTH", "1024"))
+RECOGNITION_MAX_LENGTH = int(os.getenv("RECOGNITION_MAX_LENGTH", "128"))
+CONFIDENCE_RETRY_THRESHOLD = float(os.getenv("CONFIDENCE_RETRY_THRESHOLD", "0.15"))
+
+ONNX_THREADS = int(os.getenv("ONNX_THREADS", str(min(8, max(1, os.cpu_count() or 1)))))
 
 if HTR_BATCH_SIZE < 1:
-    raise ValueError(
-        "HTR_BATCH_SIZE / RECOGNITION_BATCH_SIZE "
-        "must be at least 1"
-    )
+    raise ValueError("HTR_BATCH_SIZE / RECOGNITION_BATCH_SIZE must be at least 1")
 
-if ONNX_THREADS < 1:
-    raise ValueError(
-        "ONNX_THREADS must be at least 1"
-    )
-
-
-# =============================================================================
-# Image enhancement service
-# =============================================================================
 
 IMAGE_ENHANCE_URL = os.getenv(
     "IMAGE_ENHANCE_URL",

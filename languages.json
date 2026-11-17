@@ -1,4 +1,9 @@
 {
+  "general": {
+    "repo": "microsoft/trocr-large-handwritten",
+    "description": "Microsoft TrOCR large handwritten base model",
+    "backend": "local-pytorch"
+  },
   "estonian": {
     "repo": "Kansallisarkisto/estonian-large-handwritten",
     "description": "Estonian 19th-century manuscripts",

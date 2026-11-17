@@ -1,91 +1,104 @@
+
 # Adding New Languages to ArchXAI HTR
 
-This guide explains how to extend the system's language support by modifying the `languages.json` configuration file. Because the system is designed to be dynamic, adding a new language requires **zero code changes**, provided the model meets the architectural requirements.
+This guide explains how to extend the system's language support by modifying the `languages.json` configuration file. Adding a new language requires **zero code changes**.
 
-## ⚙️ Model Requirements
-
-To ensure a model works with the existing pipeline without causing crashes or inference errors, the model **must** satisfy the following criteria:
+## Model Requirements
 
 ### 1. Architecture: TrOCR (VisionEncoderDecoder)
-All models used in this system are based on the `microsoft/trocr-large-handwritten` architecture. Specifically, the model must be a **VisionEncoderDecoderModel**.
-*   **What this means:** The model must have a Vision Transformer (ViT) as the encoder and a language model (like RoBERTa or GPT-2) as the decoder.
-*   **Validation:** The system automatically validates the model's metadata via the Hugging Face API during startup. If the model is not a `VisionEncoderDecoder`, the system will log a warning and skip that language.
+All models must be based on the `microsoft/trocr-large-handwritten` architecture - a Vision Transformer encoder with a language model decoder.
 
 ### 2. Hosting: Hugging Face Hub
-The model must be hosted on the [Hugging Face Model Hub](https://huggingface.co/models). You only need to provide the `repo_id` (e.g., `Kansallisarkisto/estonian-large-handwritten`).
+The model must be hosted on [Hugging Face](https://huggingface.co/models). Provide the `repo_id` (e.g., `Kansallisarkisto/estonian-large-handwritten`).
 
 ### 3. Input Dimensions
-The system is optimized for text-line images resized to:
-*   **Height:** 192px
-*   **Width:** 1024px
-Models based on the standard `trocr-large` architecture handle these dimensions via positional encoding interpolation, which is automatically handled by the internal patching mechanism in `core.py`.
+The system processes text-line images resized to 192px height × 1024px width. Standard TrOCR models handle this automatically.
 
 ---
 
-## 🛠 How to Add a Language
+## How to Add a Language
 
-1.  **Find a Model**: Locate a TrOCR-based handwritten text recognition model on Hugging Face.
-2.  **Open `languages.json`**: Open the configuration file in your project root.
-3.  **Append the Entry**: Add a new key-value pair using one of the following formats:
+1. **Find a Model**: Locate a TrOCR-based handwritten text recognition model on Hugging Face
+2. **Open `languages.json`**: Edit the configuration file in the project root
+3. **Choose Backend Type**: Select the appropriate backend for your model
 
-### Option A: Extended Format (Recommended)
-Use this format to provide a description that will appear in the CLI `--list-langs` command and API metadata.
+### Backend Types
+
+| Backend | Description | When to Use |
+|---------|-------------|-------------|
+| `local-pytorch` | PyTorch model, runs in main API | Default, most models |
+| `local-onnx` | ONNX model, GPU optimized | Faster inference on GPU |
+| `remote-onnx` | External API service | Separate microservice (e.g., Cyrillic) |
+
+### Language Entry Format
+
 ```json
 "language_name": {
     "repo": "huggingface-user/model-repo-id",
-    "description": "Brief description of the dataset or time period"
+    "description": "Brief description of the model",
+    "backend": "local-pytorch"
 }
 ```
 
-### Option B: Simple Format
-Use this if you only need to map the language to a repository.
-```json
-"language_name": "huggingface-user/model-repo-id"
-```
+### Example: Adding a New Language
 
-### 📝 Example `languages.json`
 ```json
 {
   "estonian": {
     "repo": "Kansallisarkisto/estonian-large-handwritten",
-    "description": "Estonian 19th-century manuscripts"
+    "description": "Estonian 19th-century manuscripts",
+    "backend": "local-pytorch"
   },
   "finnish": {
-    "repo": "Kansallisarkisto/multicentury-htr-model",
-    "description": "Finnish multi-century HTR"
+    "repo": "Kansallisarkisto/multicentury-htr-model-onnx",
+    "description": "Finnish multi-century HTR",
+    "backend": "local-onnx"
   },
-  "custom_lang": {
-    "repo": "username/custom-trocr-model",
-    "description": "Custom model for specific historical script"
+  "my_language": {
+    "repo": "username/my-htr-model",
+    "description": "My custom handwritten text model",
+    "backend": "local-pytorch"
   }
+}
+```
+
+### Remote Backend (External Service)
+
+For models running in a separate microservice:
+
+```json
+"russian": {
+    "repo": "Kansallisarkisto/cyrillic-large-handwritten-onnx",
+    "description": "Historical Russian Cyrillic handwriting",
+    "backend": "remote-onnx",
+    "endpoint": "http://cyrillic-recognition-api:8091",
+    "timeout": 180
 }
 ```
 
 ---
 
-## 🚀 Verification
+## Verification
 
-After saving `languages.json`, you can verify the new language is active without running a full inference process:
+After saving `languages.json`, rebuild and restart the service:
 
-**Using the CLI:**
 ```bash
-python cli.py --list-langs
+docker compose build
+docker compose up -d
 ```
-If the model is compatible, you will see:
-`✅ Added custom language: 'custom_lang' → 'username/custom-trocr-model'`
 
-**Using the API:**
-1. Start the server: `python api.py`
-2. Open the Swagger UI (`http://localhost:8081/docs`)
-3. Check the `/languages` endpoint or look for the language in the `lang` dropdown of the `/process` endpoint.
+Check the `/languages` endpoint:
+```bash
+curl http://localhost:8081/languages
+```
 
 ---
 
-## ⚠️ Troubleshooting
+## Troubleshooting
 
-| Symptom | Possible Cause | Solution |
-| :--- | :--- | :--- |
-| **`Repo is not a VisionEncoderDecoderModel`** | The model uses a different architecture (e.g., CRNN, Tesseract, or pure BERT). | Ensure the model is a **TrOCR** or **VisionEncoderDecoder** variant. |
-| **`Invalid Hugging Face repo`** | Typo in the `repo_id` or the repository is set to "Private". | Verify the URL on Hugging Face. If private, ensure you are logged in via `huggingface-cli login`. |
-| **`RuntimeError: No languages loaded`** | `languages.json` has a syntax error (e.g., missing comma). | Use a JSON validator to ensure the file is correctly formatted. |
-| **Poor recognition quality** | Model is too small or trained on different handwriting styles. | Try a `large` variant of the TrOCR architecture. |
+| Symptom | Solution |
+|---------|----------|
+| Model not loading | Verify the `repo` exists on Hugging Face and is public |
+| Wrong backend error | Ensure `backend` is one of: `local-pytorch`, `local-onnx`, `remote-onnx` |
+| Remote service timeout | Increase `timeout` value or check the external service is running |
+| Poor recognition | Try a `large` variant of TrOCR or a model trained on similar handwriting |

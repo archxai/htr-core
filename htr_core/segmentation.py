@@ -55,7 +55,7 @@ class SegmentImage:
         class_id_region: int = CLASS_ID_REGION,
         class_id_line: int = CLASS_ID_LINE_UPRIGHT,
         min_polygon_points: int = 3,
-        device: str = "cuda:0",
+        device: str = "cuda",
     ):
         self.model_path = model_path
         self.max_size = max_size
@@ -76,6 +76,8 @@ class SegmentImage:
 
         self.init_model()
 
+
+
     def init_model(self) -> None:
         """Load and optimise RFDETR segmentation model."""
         try:
@@ -83,7 +85,8 @@ class SegmentImage:
                 pretrain_weights=self.model_path, device=self.device
             )
             if self.device != "cpu":
-                self.model.optimize_for_inference()
+                # Use new inference() API instead of deprecated optimize_for_inference()
+                self.model = self.model.inference()
             logger.info("✓ Segmentation model initialised successfully")
         except Exception as e:
             raise RuntimeError(f"Failed to initialise segmentation model: {e}")

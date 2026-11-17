@@ -18,14 +18,11 @@ services:
       HF_HOME: ${HF_HOME:-/root/.cache/huggingface}
       HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
       HTR_LANGUAGES_FILE: /app/languages.json
-
-      # Store materialized ONNX files as real files.
-      # This avoids Hugging Face symlink / ONNX external-data path issues.
       ARCHXAI_ONNX_MATERIALIZED_DIR: /root/.cache/huggingface/materialized_onnx
 
     volumes:
       - ./testfiles:/app/testfiles
-      - ./htr_models:/root/.cache/huggingface
+      # Poistettu: ./htr_models:/root/.cache/huggingface (estää mallien peittämisen)
 
     networks:
       - archxai-internal
@@ -85,13 +82,11 @@ services:
       HF_HOME: ${HF_HOME:-/root/.cache/huggingface}
       HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
       HTR_LANGUAGES_FILE: /app/languages.json
-
-      # Same ONNX workaround as htr-api
       ARCHXAI_ONNX_MATERIALIZED_DIR: /root/.cache/huggingface/materialized_onnx
 
     volumes:
       - ./images:/images:ro
-      - ./htr_models:/root/.cache/huggingface
+      # Poistettu: ./htr_models:/root/.cache/huggingface
 
     networks:
       - archxai-internal
@@ -110,27 +105,30 @@ services:
   cyrillic-recognition-api:
     image: archxai/cyrillic-recognition:latest
     container_name: cyrillic-recognition-api
-
     build:
       context: ./cyrillic-recognition
       dockerfile: Dockerfile
-
     environment:
+      # auto = use GPU if present in the container, else CPU.
+      # Override: EXECUTION_PROVIDER=cpu (force CPU) or cuda (force GPU).
+      EXECUTION_PROVIDER: ${CYRILLIC_EXECUTION_PROVIDER:-auto}
       MODEL_ID: Kansallisarkisto/cyrillic-large-handwritten-onnx
       MODEL_REVISION: main
-      EXECUTION_PROVIDER: ${CYRILLIC_EXECUTION_PROVIDER:-CPUExecutionProvider}
       BATCH_SIZE: ${CYRILLIC_BATCH_SIZE:-10}
       MAX_NEW_TOKENS: ${CYRILLIC_MAX_NEW_TOKENS:-128}
       NUM_BEAMS: ${CYRILLIC_NUM_BEAMS:-1}
       HF_HOME: /root/.cache/huggingface
-
-    volumes:
-      - ./cyrillic_models:/root/.cache/huggingface
-
+      PORT: 8091
+      WORKERS: 1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8091/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
     networks:
       - archxai-internal
-
-    restart: unless-stopped
+    #restart: unless-stopped
 
 
 networks:

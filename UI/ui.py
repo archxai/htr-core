@@ -123,8 +123,8 @@ def image_to_base64(path):
 
 
 def get_languages():
-    max_retries = 10
-    retry_delay = 2
+    max_retries = 12
+    retry_delay = 5
     
     for attempt in range(max_retries):
         try:
@@ -532,4 +532,5 @@ demo.launch(
     theme=gr.themes.Ocean(),
     css=get_css_with_theme(),
     server_name="0.0.0.0",
+    #share=True, #If you want a temporary public link, uncomment this
 )

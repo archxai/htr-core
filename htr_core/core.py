@@ -12,7 +12,8 @@ import torch
 from huggingface_hub import hf_hub_download
 from PIL import Image
 
-from .config import DEFAULT_DETECTION_FILENAME, DEFAULT_DETECTION_REPO_ID, get_language_config
+from .config import DEFAULT_DETECTION_FILENAME, DEFAULT_DETECTION_REPO_ID, get_language_config, get_dynamic_batch_size
+from . import gpu
 from .models import LineResult
 from .processing import crop_line_with_polygon
 from .recognition_backends import RecognitionResult, create_backend
@@ -29,17 +30,30 @@ class HTRStandaloneProcessor:
     def __init__(self, language: str, device: Optional[str] = None, mode='Balanced'):
         self.language = language.lower()
         self.spec = get_language_config(language)
-        self.device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # DYNAMINEN LAITEVALINTA
+        # Jos laitetta ei ole määritetty, etsitään optimaalinen GPU tai CPU
+        self.device = device or gpu.get_optimal_device()
+        # torch-kelpoinen laite (esim. 'directml' -> 'cpu', 'rocm' -> 'cuda')
+        self.torch_device = gpu.to_torch_device(self.device)
+        
         self.mode = mode
         self.threshold = {'Fast': .18, 'Balanced': .15, 'Accurate': .12}.get(mode, .15)
+        
+        # DYNAMINEN BATCH-KOKO
+        self.batch_size = get_dynamic_batch_size(self.device)
         
         if self.device == 'cpu':
             torch.set_num_threads(min(32, os.cpu_count() or 1))
         
         self.segmenter = self._segmenter()
+        # Backend saa logiikan laitteen (ONNX-providers ratkeavat sen perusteella)
         self.recognizer = create_backend(self.spec, self.device)
+        
+        logger.info(f"HTR Processor initialized: Device={self.device}, BatchSize={self.batch_size}, Mode={self.mode}")
     
     def _segmenter(self):
+        # Käytetään laitetta avaimena, jotta eri GPU:illa on omat segmentointimallinsa
         key = f'{self.device}:{self.threshold}'
         with _LOCK:
             if key not in _DET:
@@ -51,7 +65,9 @@ class HTRStandaloneProcessor:
                     str(weights),
                     max_size=768,
                     confidence_threshold=self.threshold,
-                    device=self.device
+                    # RF-DETR siirtää device:n suoraan torchille -> käytetään
+                    # torch-kelpoista arvoa ('directml' -> 'cpu', 'rocm' -> 'cuda')
+                    device=self.torch_device
                 )
             return _DET[key]
     
