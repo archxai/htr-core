@@ -42,8 +42,6 @@ docker compose -f docker-compose.yaml -f docker-compose.gpu.yaml up -d
 | API Docs | http://localhost:8081/docs |
 
 > **Note:** If accessing from another machine, replace `localhost` with the server's IP address. For example: `http://192.168.1.100:7860`
->
-> **Note:** Running under a domain name (e.g., `htr.example.com`) requires additional configuration (reverse proxy, SSL certificates, etc.) and is not covered here.
 
 ## Usage
 
@@ -65,6 +63,72 @@ curl -X POST 'http://localhost:8081/process?lang=finnish' \
 # List available languages
 curl http://localhost:8081/languages
 ```
+
+## Running Behind a Reverse Proxy (Domain Name)
+
+If you want to access the service via a domain name (e.g., `https://htr.example.com/htr/`), you need to configure a reverse proxy.
+
+### 1. Update Gradio Configuration
+
+Edit `htr-core/UI/ui.py` and add `root_path="/htr"` to the `demo.launch()` call:
+
+```python
+demo.launch(
+    theme=gr.themes.Ocean(),
+    css=get_css_with_theme(),
+    server_name="0.0.0.0",
+    server_port=7860,
+    root_path="/htr",  # Required when behind reverse proxy with path prefix
+)
+```
+
+### 2. Configure Apache Reverse Proxy
+
+Example Apache configuration for HTTPS with path prefix:
+
+```apache
+<IfModule mod_ssl.c>
+<VirtualHost *:443>
+ServerName htr.example.com
+ServerAdmin webmaster@localhost
+ErrorLog ${APACHE_LOG_DIR}/error.log
+CustomLog ${APACHE_LOG_DIR}/access.log combined
+SSLProxyEngine On
+ProxyPreserveHost On
+ProxyRequests Off
+RequestHeader set X-Forwarded-Proto "https"
+RequestHeader set X-Forwarded-Port "443"
+
+# Proxy Gradio UI
+ProxyPass /htr/ http://192.168.10.192:7860/
+ProxyPassReverse /htr/ http://192.168.10.192:7860/
+
+# WebSocket proxy (required for Gradio heartbeat/queue)
+RewriteEngine On
+RewriteCond %{HTTP:Upgrade} websocket [NC]
+RewriteCond %{HTTP:Connection} upgrade [NC]
+RewriteRule ^/?(.*) "ws://192.168.10.192:7860/$1" [P,L]
+
+SSLCertificateFile /etc/letsencrypt/live/example.com/fullchain.pem
+SSLCertificateKeyFile /etc/letsencrypt/live/example.com/privkey.pem
+</VirtualHost>
+</IfModule>
+```
+
+### 3. Restart Services
+
+```bash
+# Rebuild and restart the UI container to pick up the root_path change
+cd ../htr-core
+docker compose build htr-ui
+docker compose up -d htr-ui
+```
+
+### 4. Access via Domain
+
+After configuration, access the service at:
+- **Web Interface:** `https://htr.example.com/htr/`
+- **API:** `https://htr.example.com/htr/` (proxied to port 8081)
 
 ## Stopping
 
@@ -97,6 +161,11 @@ docker compose -f docker-compose.gpu.yaml exec htr-api nvidia-smi
 
 **Slow processing:**
 Use the GPU version for faster transcription.
+
+**Images not showing when using domain:**
+- Ensure `root_path="/htr"` is set in `ui.py`
+- Ensure Apache proxy path matches (`/htr/` in both ProxyPass and root_path)
+- Restart the htr-ui container after making changes
 
 ## Requirements
 

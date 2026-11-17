@@ -1,3 +1,5 @@
+# htr-core/UI/ui.py
+
 from pathlib import Path
 import base64
 import io
@@ -35,6 +37,9 @@ PROCESS_URL = f"{API_BASE_URL}/process"
 LANGUAGES_URL = f"{API_BASE_URL}/languages"
 
 DEFAULT_LANGUAGES = ["estonian", "finnish", "latvian", "swedish"]
+
+# Project info
+ARCHXAI_WEBSITE = "https://centralbaltic.eu/project/archxai/"
 
 
 def load_theme_config():
@@ -94,7 +99,7 @@ def get_css_with_theme():
     --text-header: {txt.get("header", "#f8fafc")};
     --border-default: {brd.get("default", "#1e3a5f")};
     --border-input: {brd.get("input_default", "#334155")};
-    --border-focus: {brd.get("input_focus", "#38bdf8")};
+    --border-focus: {brd.get("border-focus", "#38bdf8")};
     --accent-primary: {acc.get("primary", "#2563eb")};
     --accent-hover: {acc.get("hover", "#1d4ed8")};
     --accent-glow: {acc.get("glow", "#38bdf8")};
@@ -430,103 +435,185 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
         """
     )
 
-    with gr.Row():
-        with gr.Column(scale=1, elem_classes=["htr-panel"]):
-            image_input = gr.Image(
-                type="filepath",
-                label="Upload image",
-            )
-
-            language_input = gr.Radio(
-                choices=available_languages,
-                value=default_language,
-                label="Language of the text",
-            )
-
-            doc_type_input = gr.Textbox(
-                value="Historical_Manuscript",
-                label="Document type",
-            )
-
-            rerun_input = gr.Checkbox(
-                value=False,
-                label="Force re-process",
-                info="Run processing again even if a result already exists."
-            )
-
-            alternative_input = gr.Checkbox(
-                value=False,
-                label="Store as alternative result",
-                info="Save the result as an alternative version instead of replacing the current one."
-            )
-
-            submit_button = gr.Button(
-                "Recognize text",
-                variant="primary",
-            )
-            
-            # Info text about processing time
+    # =============================================================================
+    # TABS
+    # =============================================================================
+    with gr.Tabs():
+        # -------------------------------------------------------------------------
+        # Tab 1: About (default visible)
+        # -------------------------------------------------------------------------
+        with gr.Tab("About", id="about"):
             gr.HTML(
-                """
-                <div style="margin-top: 10px; padding: 10px; background: rgba(37, 99, 235, 0.1); border-radius: 8px; font-size: 12px; color: #94a3b8;">
-                    <strong>Note:</strong> Processing large historical documents with many text lines 
-                    can take several minutes. Please be patient while the AI analyzes your document.
+                f"""
+                <div style="padding: 20px; max-width: 800px; margin: 0 auto;">
+                    <h2 style="color: #38bdf8; margin-bottom: 20px;">About This Demo</h2>
+                    
+                    <p style="font-size: 16px; line-height: 1.6; color: #e5e7eb; margin-bottom: 20px;">
+                        This is a public demonstration of the <strong>ArchXAI Handwritten Text Recognition (HTR) system</strong>. 
+                        The system uses advanced AI models to automatically transcribe images of handwritten historical documents 
+                        into digital text, preserving the natural reading order of the original documents.
+                    </p>
+                    
+                    <h3 style="color: #38bdf8; margin-top: 30px; margin-bottom: 15px;">Supported Languages</h3>
+                    <ul style="color: #94a3b8; line-height: 1.8; font-size: 15px;">
+                        <li>Finnish</li>
+                        <li>Swedish</li>
+                        <li>Estonian</li>
+                        <li>Latvian</li>
+                        <li>Russian (Cyrillic)</li>
+                        <li>+General via TR-OCR large handwritten</li>
+                    </ul>
+                    
+                    <h3 style="color: #f97316; margin-top: 30px; margin-bottom: 15px;">⚠️ Important Notice</h3>
+                    <div style="background: rgba(249, 115, 22, 0.15); border: 1px solid #f97316; border-radius: 8px; padding: 20px; margin-bottom: 20px;">
+                        <p style="color: #e5e7eb; font-size: 15px; line-height: 1.6; margin: 0;">
+                            <strong>This is a public demo environment.</strong><br><br>
+                            <strong>Do NOT upload:</strong>
+                        </p>
+                        <ul style="color: #fca5a5; line-height: 1.8; font-size: 14px; margin-top: 10px;">
+                            <li>Personal documents containing sensitive information</li>
+                            <li>Private or confidential records</li>
+                            <li>Documents with restricted or classified content</li>
+                            <li>Any material that should not be shared publicly</li>
+                        </ul>
+                        <p style="color: #94a3b8; font-size: 14px; margin-top: 15px; margin-bottom: 0;">
+                            All uploaded images are processed and stored for undefined time for demonstration purposes. 
+                            Use only sample or test images that you have permission to process.
+                        </p>
+                    </div>
+                    
+                    <h3 style="color: #38bdf8; margin-top: 30px; margin-bottom: 15px;">About the ArchXAI Project</h3>
+                    <p style="color: #94a3b8; font-size: 15px; line-height: 1.6; margin-bottom: 20px;">
+                        ArchXAI is a research project focused on developing AI tools for digitizing and analyzing 
+                        historical documents. This demo showcases our Handwritten Text Recognition technology, 
+                        which can automatically transcribe handwritten manuscripts from the Baltic and Nordic regions.
+                    </p>
+                    
+                    <div style="text-align: center; margin-top: 30px;">
+                        <a href="{ARCHXAI_WEBSITE}" target="_blank" style="
+                            display: inline-block;
+                            background: #2563eb;
+                            color: white;
+                            padding: 12px 24px;
+                            border-radius: 8px;
+                            text-decoration: none;
+                            font-weight: bold;
+                            font-size: 16px;
+                            transition: background 0.2s;
+                        " onmouseover="this.style.background='#1d4ed8'" onmouseout="this.style.background='#2563eb'">
+                            Learn More About ArchXAI →
+                        </a>
+                    </div>
+                    
+                    <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #334155; text-align: center;">
+                        <p style="color: #64748b; font-size: 13px;">
+                            This demo is part of the Central Baltic Programme project ArchXAI
+                        </p>
+                    </div>
                 </div>
                 """
             )
 
-        with gr.Column(scale=2, elem_classes=["result-panel"]):
-            text_output = gr.Textbox(
-                label="Recognized text",
-                lines=18,
-                elem_classes=["primary-output"],
-            )
+        # -------------------------------------------------------------------------
+        # Tab 2: HTR Recognition
+        # -------------------------------------------------------------------------
+        with gr.Tab("HTR Recognition", id="recognition"):
+            with gr.Row():
+                with gr.Column(scale=1, elem_classes=["htr-panel"]):
+                    image_input = gr.Image(
+                        type="filepath",
+                        label="Upload image",
+                    )
 
-            summary_output = gr.Markdown(
-                label="Summary",
-            )
+                    language_input = gr.Radio(
+                        choices=available_languages,
+                        value=default_language,
+                        label="Language of the text",
+                    )
 
-    with gr.Accordion("Line-level results", open=False):
-        with gr.Row():
-            with gr.Column(scale=1):
-                lines_output = gr.Markdown(
-                    label="Lines",
+                    doc_type_input = gr.Textbox(
+                        value="Historical_Manuscript",
+                        label="Document type",
+                    )
+
+                    rerun_input = gr.Checkbox(
+                        value=False,
+                        label="Force re-process",
+                        info="Run processing again even if a result already exists."
+                    )
+
+                    alternative_input = gr.Checkbox(
+                        value=False,
+                        label="Store as alternative result",
+                        info="Save the result as an alternative version instead of replacing the current one."
+                    )
+
+                    submit_button = gr.Button(
+                        "Recognize text",
+                        variant="primary",
+                    )
+                    
+                    # Info text about processing time
+                    gr.HTML(
+                        """
+                        <div style="margin-top: 10px; padding: 10px; background: rgba(37, 99, 235, 0.1); border-radius: 8px; font-size: 12px; color: #94a3b8;">
+                            <strong>Note:</strong> Processing large historical documents with many text lines 
+                            can take several minutes. Please be patient while the AI analyzes your document.
+                        </div>
+                        """
+                    )
+
+                with gr.Column(scale=2, elem_classes=["result-panel"]):
+                    text_output = gr.Textbox(
+                        label="Recognized text",
+                        lines=18,
+                        elem_classes=["primary-output"],
+                    )
+
+                    summary_output = gr.Markdown(
+                        label="Summary",
+                    )
+
+            with gr.Accordion("Line-level results", open=False):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        lines_output = gr.Markdown(
+                            label="Lines",
+                        )
+                    with gr.Column(scale=1):
+                        boxed_image_output = gr.Image(
+                            label="Boxed Image",
+                            elem_classes=["boxed-image-display"],
+                        )
+
+            with gr.Accordion("Metrics", open=False):
+                metrics_output = gr.Markdown(
+                    label="Processing metrics",
                 )
-            with gr.Column(scale=1):
-                boxed_image_output = gr.Image(
-                    label="Boxed Image",
-                    elem_classes=["boxed-image-display"],
+
+            with gr.Accordion("Raw API response", open=False):
+                raw_output = gr.JSON(
+                    label="Raw JSON",
                 )
 
-    with gr.Accordion("Metrics", open=False):
-        metrics_output = gr.Markdown(
-            label="Processing metrics",
-        )
-
-    with gr.Accordion("Raw API response", open=False):
-        raw_output = gr.JSON(
-            label="Raw JSON",
-        )
-
-    submit_button.click(
-        fn=process_image,
-        inputs=[
-            image_input,
-            language_input,
-            doc_type_input,
-            rerun_input,
-            alternative_input,
-        ],
-        outputs=[
-            text_output,
-            summary_output,
-            lines_output,
-            metrics_output,
-            raw_output,
-            boxed_image_output,
-        ],
-    )
-
+            submit_button.click(
+                fn=process_image,
+                inputs=[
+                    image_input,
+                    language_input,
+                    doc_type_input,
+                    rerun_input,
+                    alternative_input,
+                ],
+                outputs=[
+                    text_output,
+                    summary_output,
+                    lines_output,
+                    metrics_output,
+                    raw_output,
+                    boxed_image_output,
+                ],
+            )
 
 demo.launch(
     theme=gr.themes.Ocean(),
