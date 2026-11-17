@@ -533,4 +533,5 @@ demo.launch(
     css=get_css_with_theme(),
     server_name="0.0.0.0",
     #share=True, #If you want a temporary public link, uncomment this
+    #root_path="/htr/", Uncomment when running behind a reverse proxy with a subpath (e.g., /htr/)
 )
