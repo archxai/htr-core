@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -48,6 +49,9 @@ EXIF_RESOLUTION_UNIT_MAP = {
     5: 'um',
 }
 
+# Maximum allowed length for string values
+MAX_STRING_LENGTH = 10000
+
 
 def _parse_exif_datetime(exif_string: Optional[str]) -> Optional[datetime]:
     """Parse EXIF datetime string to datetime object."""
@@ -66,6 +70,183 @@ def _parse_exif_resolution_unit(value: Optional[int]) -> Optional[str]:
     if value is None:
         return None
     return EXIF_RESOLUTION_UNIT_MAP.get(value)
+
+
+def datetime_to_str(value: datetime) -> str:
+    """
+    Convert datetime to ISO 8601 string for JSON serialization.
+    
+    Use this when you need to serialize datetime for JSON (e.g., API responses).
+    For database storage via asyncpg, keep datetime objects as-is.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        # Ensure timezone-aware
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return str(value)
+
+
+def sanitize_for_json(
+    value: Any, 
+    max_length: int = MAX_STRING_LENGTH,
+    preserve_datetime: bool = True
+) -> Any:
+    """
+    Recursively sanitize any value for safe JSON serialization.
+    
+    Handles:
+    - Null bytes (0x00) which break PostgreSQL UTF-8
+    - Control characters that break JSON
+    - Binary data from EXIF
+    - Non-serializable objects
+    
+    IMPORTANT: By default, datetime objects are PRESERVED for asyncpg compatibility.
+    Use datetime_to_str() separately if you need ISO strings in JSON output.
+    
+    Args:
+        value: Any value to sanitize
+        max_length: Maximum string length to prevent oversized data
+        preserve_datetime: If True, keep datetime objects as-is (for asyncpg).
+                          If False, convert to ISO string (for JSON API responses).
+        
+    Returns:
+        JSON-safe sanitized value
+    """
+    if value is None:
+        return None
+    
+    # Handle datetime objects - PRESERVE for asyncpg compatibility
+    if isinstance(value, datetime):
+        if preserve_datetime:
+            # Keep as datetime object for asyncpg to encode properly
+            if value.tzinfo is None:
+                return value.replace(tzinfo=timezone.utc)
+            return value
+        else:
+            # Convert to ISO string for JSON serialization
+            return datetime_to_str(value)
+    
+    # Handle date objects (no time component)
+    if hasattr(value, 'date') and not isinstance(value, datetime):
+        # It's a date but not datetime - convert to string
+        return str(value)[:max_length] if value else None
+    
+    # Handle bytes - decode safely
+    if isinstance(value, bytes):
+        try:
+            # Remove null bytes and decode
+            cleaned = value.replace(b'\x00', b'')
+            return cleaned.decode('utf-8', errors='replace')[:max_length]
+        except Exception:
+            return None
+    
+    # Handle strings
+    if isinstance(value, str):
+        # Remove null bytes (invalid in UTF-8)
+        cleaned = value.replace('\x00', '')
+        # Remove other control characters except those allowed in JSON (\n, \r, \t)
+        cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', cleaned)
+        return cleaned.strip()[:max_length] if cleaned else None
+    
+    # Handle numbers
+    if isinstance(value, (int, float)):
+        # Handle NaN and Infinity which are invalid in JSON
+        if isinstance(value, float):
+            if value != value:  # NaN check
+                return None
+            if value == float('inf') or value == float('-inf'):
+                return None
+        return value
+    
+    # Handle booleans
+    if isinstance(value, bool):
+        return value
+    
+    # Handle lists/tuples
+    if isinstance(value, (list, tuple)):
+        result = []
+        for item in value:
+            sanitized = sanitize_for_json(item, max_length, preserve_datetime)
+            if sanitized is not None:
+                result.append(sanitized)
+        return result if result else None
+    
+    # Handle dictionaries
+    if isinstance(value, dict):
+        result = {}
+        for k, v in value.items():
+            # Sanitize key - must be string
+            clean_key = sanitize_for_json(k, max_length, preserve_datetime)
+            if clean_key is not None and isinstance(clean_key, str):
+                sanitized = sanitize_for_json(v, max_length, preserve_datetime)
+                if sanitized is not None:
+                    result[clean_key] = sanitized
+        return result if result else None
+    
+    # Handle other types - convert to string safely
+    try:
+        result = str(value)
+        return sanitize_for_json(result, max_length, preserve_datetime)
+    except Exception:
+        return None
+
+
+def safe_json_dumps(data: Any, max_length: int = MAX_STRING_LENGTH) -> Optional[str]:
+    """
+    Safely serialize data to JSON string for API responses.
+    
+    Use this for JSON serialization where datetime objects should be
+    converted to ISO strings (e.g., for HTTP API responses).
+    
+    For database storage via asyncpg, pass data directly to sanitize_for_json()
+    with preserve_datetime=True (the default).
+    
+    Args:
+        data: Data to serialize
+        max_length: Maximum length for string values
+        
+    Returns:
+        Valid JSON string or None if serialization fails
+    """
+    if data is None:
+        return None
+    
+    try:
+        # Sanitize with datetime converted to ISO strings for JSON
+        sanitized = sanitize_for_json(data, max_length, preserve_datetime=False)
+        
+        if sanitized is None:
+            return None
+        
+        # Serialize to JSON with ensure_ascii=False for unicode
+        return json.dumps(sanitized, ensure_ascii=False, separators=(',', ':'))
+    except Exception as e:
+        logger.warning(f"JSON serialization failed: {e}")
+        return None
+
+
+def _sanitize_string(value: Any) -> Optional[str]:
+    """
+    Legacy function - kept for backward compatibility.
+    
+    Remove null bytes and other invalid UTF-8 characters from a value,
+    returning a safe string or None.
+    """
+    if value is None:
+        return None
+    
+    sanitized = sanitize_for_json(value, preserve_datetime=False)
+    
+    if isinstance(sanitized, str):
+        return sanitized
+    
+    if sanitized is not None:
+        return str(sanitized)[:MAX_STRING_LENGTH]
+    
+    return None
 
 
 def extract_metadata_from_image(
@@ -90,7 +271,7 @@ def extract_metadata_from_image(
     compression_type = format_str
     compression_quality = None
     
-    # EXIF extraction
+    # EXIF extraction with proper sanitization
     raw_exif_data = None
     exif_make = exif_model = exif_datetime_str = exif_software = None
     exif_datetime: Optional[datetime] = None
@@ -100,15 +281,41 @@ def extract_metadata_from_image(
     try:
         exif = img.getexif()
         if exif:
-            raw_exif_data = {str(k): str(v) for k, v in exif.items()}
-            exif_make = str(exif.get(271)) if 271 in exif else None
-            exif_model = str(exif.get(272)) if 272 in exif else None
-            exif_datetime_str = str(exif.get(306)) if 306 in exif else None
+            # Build EXIF dictionary with sanitized values
+            sanitized_exif = {}
+            for k, v in exif.items():
+                clean_value = sanitize_for_json(v, preserve_datetime=False)
+                if clean_value is not None:
+                    # Limit key length too
+                    clean_key = str(k)[:100]
+                    sanitized_exif[clean_key] = clean_value
+            
+            # Serialize to JSON string for storage
+            if sanitized_exif:
+                raw_exif_data = safe_json_dumps(sanitized_exif)
+            
+            # Extract individual EXIF fields with sanitization
+            exif_make = sanitize_for_json(exif.get(271), preserve_datetime=False)
+            exif_model = sanitize_for_json(exif.get(272), preserve_datetime=False)
+            exif_datetime_str = sanitize_for_json(exif.get(306), preserve_datetime=False)
+            exif_software = sanitize_for_json(exif.get(305), preserve_datetime=False)
             exif_datetime = _parse_exif_datetime(exif_datetime_str)
-            exif_software = str(exif.get(305)) if 305 in exif else None
             exif_orientation = exif.get(274)
-            exif_x_resolution = float(exif.get(282)) if 282 in exif and exif.get(282) else None
-            exif_y_resolution = float(exif.get(283)) if 283 in exif and exif.get(283) else None
+            
+            x_res = exif.get(282)
+            if x_res is not None:
+                try:
+                    exif_x_resolution = float(x_res)
+                except (ValueError, TypeError):
+                    pass
+            
+            y_res = exif.get(283)
+            if y_res is not None:
+                try:
+                    exif_y_resolution = float(y_res)
+                except (ValueError, TypeError):
+                    pass
+            
             exif_resolution_unit_raw = exif.get(296)
             exif_resolution_unit = _parse_exif_resolution_unit(exif_resolution_unit_raw)
     except Exception as e:
@@ -119,11 +326,11 @@ def extract_metadata_from_image(
         "image_width": width,
         "image_height": height,
         "mime_type": mime_type,
-        "original_filename": original_filename,
-        "original_extension": extension,
+        "original_filename": _sanitize_string(original_filename),
+        "original_extension": _sanitize_string(extension),
         "exif_make": exif_make,
         "exif_model": exif_model,
-        "exif_datetime": exif_datetime,
+        "exif_datetime": exif_datetime_str,
         "exif_software": exif_software,
         "exif_orientation": exif_orientation,
         "exif_x_resolution": exif_x_resolution,
@@ -134,7 +341,7 @@ def extract_metadata_from_image(
         "has_alpha": has_alpha,
         "compression_type": compression_type,
         "compression_quality": compression_quality,
-        "raw_exif_data": json.dumps(raw_exif_data) if raw_exif_data else None,
+        "raw_exif_data": raw_exif_data,  # Already a JSON string
     }
 
 
@@ -327,6 +534,8 @@ class HTRService:
             preprocessed_storage_key = None
             
             if preprocess_method != "none":
+                # NOTE: datetime objects are kept as-is for asyncpg compatibility
+                # Do NOT convert to string before storing to database
                 metadata["preprocessed_at"] = datetime.now(timezone.utc)
                 metadata["preprocessing_version"] = "1.0"
                 preprocessed_buffer = io.BytesIO()
@@ -340,14 +549,18 @@ class HTRService:
             # Upload original to MinIO (AFTER metadata extraction, BEFORE DB)
             storage_key = self.storage.upload_image(image_bytes, file_hash)
             
-            # Initialize document with FULL metadata
+            # Sanitize metadata for database - PRESERVE datetime objects
+            # asyncpg will handle datetime encoding to PostgreSQL TIMESTAMPTZ
+            sanitized_metadata = sanitize_for_json(metadata, preserve_datetime=True)
+            
+            # Initialize document with sanitized metadata
             doc_id, pic_id = await self.db.initialize_document(
                 doc_type=doc_type,
                 storage_key=storage_key,
                 file_hash=file_hash,
                 archive_origin='htr-core',
                 collection_type=doc_type,
-                metadata=metadata,
+                metadata=sanitized_metadata,
                 force_new_picture=alternative
             )
             
@@ -380,6 +593,7 @@ class HTRService:
                 f"Language detection complete: detected={detected_lang}, "
                 f"confidences={lang_detections}"
             )
+            
             # Save HTR results
             text_id = await self.db.save_htr_results(
                 doc_id=doc_id,
@@ -412,6 +626,9 @@ class HTRService:
             
             elapsed = (time.time() - start_time) * 1000
             
+            # For API response, convert datetime to ISO string
+            response_metadata = sanitize_for_json(metadata, preserve_datetime=False)
+            
             result = {
                 "status": "success",
                 "text": full_text,
@@ -429,7 +646,6 @@ class HTRService:
                 "lines": [
                     {
                         "text": l.text if hasattr(l, 'text') else "",
-                        # FIX: Use recognition_confidence instead of non-existent 'confidence'
                         "confidence": l.recognition_confidence if hasattr(l, 'recognition_confidence') else 0.0,
                         "bbox": l.bbox if hasattr(l, 'bbox') else None,
                         "orientation": l.orientation if hasattr(l, 'orientation') else "upright",
@@ -445,7 +661,7 @@ class HTRService:
                 "detected_languages": lang_detections,
                 "detected_language_code": detected_lang,
                 "processing_time_ms": elapsed,
-                "image_metadata": metadata
+                "image_metadata": response_metadata  # ISO strings for API response
             }
             
             logger.info(
