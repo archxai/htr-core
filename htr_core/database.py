@@ -254,7 +254,7 @@ class AsyncArchXAIDatabaseHandler:
                         query += f' AND "inference_mode" = ${len(params) + 1}::inference_mode'
                         params.append(inference_mode)
                     
-                    text_ids = await conn.fetchvals(query, *params)
+                    text_ids = [r["text_id"] for r in await conn.fetch(query, *params)]
                     
                     if text_ids:
                         # Delete Text_Lines and Text_Segments for each text
@@ -304,10 +304,10 @@ class AsyncArchXAIDatabaseHandler:
                         metadata_id = pic_row["metadata_id"]
                         
                         # Get text_ids to delete child records
-                        text_ids = await conn.fetchvals(
+                        text_ids = [r["text_id"] for r in await conn.fetch(
                             'SELECT "text_id" FROM "Texts" WHERE "picture_id" = $1',
                             pic_id
-                        )
+                        )]
                         for text_id in text_ids:
                             await conn.execute('DELETE FROM "Text_Lines" WHERE "text_id" = $1', text_id)
                             await conn.execute('DELETE FROM "Text_Segments" WHERE "text_id" = $1', text_id)
