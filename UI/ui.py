@@ -36,7 +36,11 @@ IMAGES_API_URL = os.getenv("IMAGES_API_URL", "http://data-retriever:8000")
 PROCESS_URL = f"{API_BASE_URL}/process"
 LANGUAGES_URL = f"{API_BASE_URL}/languages"
 
-DEFAULT_LANGUAGES = ["estonian", "finnish", "latvian", "swedish"]
+# Used only if the API's /languages can't be reached
+DEFAULT_LANGUAGES = [
+    {"code": code, "name": code.capitalize(), "description": None, "cyrillic": "optional"}
+    for code in ("estonian", "finnish", "latvian", "swedish")
+]
 
 # Project info
 ARCHXAI_WEBSITE = "https://centralbaltic.eu/project/archxai/"
@@ -128,16 +132,20 @@ def image_to_base64(path):
 
 
 def get_languages():
+    """
+    Language profiles from the API's /languages, as a list of dicts with at
+    least code, name, description and cyrillic ("none" | "optional" | "always").
+    """
     max_retries = 12
     retry_delay = 5
-    
+
     for attempt in range(max_retries):
         try:
             response = requests.get(LANGUAGES_URL, timeout=LANGUAGE_API_TIMEOUT)
             response.raise_for_status()
 
             data = response.json()
-            
+
             if isinstance(data, dict) and "available_languages" in data:
                 languages = data.get("available_languages", [])
             elif isinstance(data, list):
@@ -145,14 +153,21 @@ def get_languages():
             else:
                 languages = []
 
-            if not languages:
-                return DEFAULT_LANGUAGES
-
-            # Convert list of objects to dict mapping code -> name
-            if languages and isinstance(languages[0], dict):
-                return {lang["code"]: lang["name"] for lang in languages}
-
-            return languages
+            profiles = []
+            for lang in languages:
+                if isinstance(lang, str):  # old API: plain codes
+                    lang = {"code": lang}
+                if isinstance(lang, dict) and lang.get("code"):
+                    profiles.append({
+                        "code": lang["code"],
+                        "name": lang.get("name") or lang["code"].capitalize(),
+                        "description": lang.get("description"),
+                        "cyrillic": lang.get("cyrillic", "none"),
+                        "cyrillic_model": lang.get("cyrillic_model"),
+                        "repo_id": lang.get("repo_id"),
+                        "detector": lang.get("detector"),
+                    })
+            return profiles or DEFAULT_LANGUAGES
 
         except requests.exceptions.RequestException as error:
             if attempt < max_retries - 1:
@@ -163,6 +178,57 @@ def get_languages():
                 return DEFAULT_LANGUAGES
 
     return DEFAULT_LANGUAGES
+
+
+def language_choices(profiles):
+    """Dropdown choices: (label shown, value sent to the API)."""
+    choices = []
+    for p in profiles:
+        label = p["name"]
+        if p.get("description"):
+            label = f"{label} — {p['description']}"
+        choices.append((label, p["code"]))
+    return choices
+
+
+def language_details(code):
+    """Markdown describing the selected profile."""
+    profile = PROFILES.get(code)
+    if not profile:
+        return ""
+    parts = [f"**{profile['name']}**"]
+    if profile.get("description"):
+        parts.append(profile["description"])
+    models = []
+    if profile.get("repo_id"):
+        models.append(f"Recognition model: `{profile['repo_id']}`")
+    if profile.get("detector"):
+        models.append(f"Detection: {'Paddle' if profile['detector'] == 'paddle' else 'RF-DETR'}")
+    if profile.get("cyrillic") == "always":
+        models.append("All lines are read as Cyrillic")
+    elif profile.get("cyrillic") == "optional" and profile.get("cyrillic_model"):
+        models.append(f"Optional Cyrillic model: `{profile['cyrillic_model']}`")
+    if models:
+        parts.append("  \n".join(models))
+    return "\n\n".join(parts)
+
+
+def cyrillic_checkbox_state(code):
+    """Checkbox update for the selected profile."""
+    support = PROFILES.get(code, {}).get("cyrillic", "none")
+    if support == "optional":
+        return gr.update(value=False, interactive=True,
+                         info="Detect the writing system of each line and read Cyrillic lines "
+                              "with the Cyrillic model. Slower; use for documents that mix scripts.")
+    if support == "always":
+        return gr.update(value=True, interactive=False,
+                         info="This model reads every line as Cyrillic.")
+    return gr.update(value=False, interactive=False,
+                     info="Not available for this model.")
+
+
+def on_language_change(code):
+    return language_details(code), cyrillic_checkbox_state(code)
 
 
 def get_confidence_color(value):
@@ -222,7 +288,7 @@ def fetch_boxed_image(doc_id: int):
         return None
 
 
-def process_image(image_path, language, doc_type, rerun, alternative):
+def process_image(image_path, language, cyrillic, doc_type, rerun, alternative):
     """
     Process image through HTR pipeline.
     
@@ -255,15 +321,20 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             if content_type is None:
                 content_type = "image/jpeg"
 
+            params = {
+                "lang": language.lower(),
+                "doc_type": doc_type,
+                "rerun": rerun,
+                "alternative": alternative,
+                "mode": "Balanced",
+            }
+            # Only for latin profiles; "always" profiles detect Cyrillic by themselves
+            if cyrillic and PROFILES.get(language, {}).get("cyrillic") == "optional":
+                params["cyrillic"] = True
+
             response = requests.post(
                 PROCESS_URL,
-                params={
-                    "lang": language.lower(),
-                    "doc_type": doc_type,
-                    "rerun": rerun,
-                    "alternative": alternative,
-                    "mode": "Balanced",
-                },
+                params=params,
                 files={
                     "file": (os.path.basename(image_path), image_file, content_type),
                 },
@@ -307,6 +378,7 @@ def process_image(image_path, language, doc_type, rerun, alternative):
             f"**Confidence:** {get_confidence_color(confidence)}\n\n"
             f"**Processing time:** {format_seconds(metrics.get('total_time_sec'))}\n\n"
             f"**Model version:** {model_version}\n\n"
+            f"**Cyrillic detection:** {'on' if data.get('cyrillic_detection') else 'off'}\n\n"
             f"**Detected language:** {detected_lang.upper() if detected_lang else 'N/A'}"
         )
 
@@ -407,8 +479,9 @@ def format_metrics(data):
     return "No metrics found."
 
 
-available_languages = get_languages()
-default_language = "finnish" if "finnish" in available_languages else available_languages[0]
+available_profiles = get_languages()
+PROFILES = {p["code"]: p for p in available_profiles}
+default_language = "finnish" if "finnish" in PROFILES else available_profiles[0]["code"]
 
 
 with gr.Blocks(title="Handwritten Text Recognition") as demo:
@@ -524,10 +597,24 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                         label="Upload image",
                     )
 
-                    language_input = gr.Radio(
-                        choices=available_languages,
+                    language_input = gr.Dropdown(
+                        choices=language_choices(available_profiles),
                         value=default_language,
-                        label="Language of the text",
+                        label="Language and model",
+                    )
+
+                    language_info = gr.Markdown(language_details(default_language))
+
+                    cyrillic_input = gr.Checkbox(
+                        label="Also detect Cyrillic lines",
+                        **{k: v for k, v in cyrillic_checkbox_state(default_language).items()
+                           if k in ("value", "interactive", "info")},
+                    )
+
+                    language_input.change(
+                        fn=on_language_change,
+                        inputs=language_input,
+                        outputs=[language_info, cyrillic_input],
                     )
 
                     doc_type_input = gr.Textbox(
@@ -600,6 +687,7 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                 inputs=[
                     image_input,
                     language_input,
+                    cyrillic_input,
                     doc_type_input,
                     rerun_input,
                     alternative_input,
