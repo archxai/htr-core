@@ -1,3 +1,11 @@
+# Internal ArchXAI services are reached directly, never through an HTTP proxy.
+# If the host's Docker client has a proxy configured (~/.docker/config.json),
+# Docker sets HTTP_PROXY/http_proxy in the containers, and Python's HTTP
+# libraries would send even http://htr-api:8081 to the proxy, which can't
+# resolve Docker service names. External downloads (Hugging Face) still use
+# the proxy. NO_PROXY from the shell running docker compose is appended.
+x-no-proxy: &no-proxy "htr-api,htr-ui,postgres-archxai,minio-archxai,langdetect-archxai,image-enhance-archxai,metadata-archxai,data-retriever,data_retriever,localhost,127.0.0.1,${NO_PROXY:-}"
+
 services:
 
   htr-api:
@@ -21,6 +29,8 @@ services:
       HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
       HTR_LANGUAGES_FILE: /app/languages.json
       HTR_TMP_DIR: /tmp/htr
+      NO_PROXY: *no-proxy
+      no_proxy: *no-proxy
 
     # nafrec runs its model and CPU workers as separate processes
     shm_size: "2gb"
@@ -51,6 +61,8 @@ services:
 
     environment:
       API_BASE_URL: http://htr-api:8081
+      NO_PROXY: *no-proxy
+      no_proxy: *no-proxy
 
     volumes:
       - ./UI:/app/UI
@@ -86,6 +98,8 @@ services:
       HF_HUB_CACHE: ${HF_HUB_CACHE:-/root/.cache/huggingface/hub}
       HTR_LANGUAGES_FILE: /app/languages.json
       HTR_TMP_DIR: /tmp/htr
+      NO_PROXY: *no-proxy
+      no_proxy: *no-proxy
 
     shm_size: "2gb"
 

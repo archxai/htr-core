@@ -278,6 +278,7 @@ Multiple GPUs are used automatically (one model worker each); restrict with `NAF
 | `A model worker process died` | See the traceback above it in the `htr-api` log; the engine restarts on the next request |
 | Language missing from `/languages` | The profile is invalid; see the error in the log |
 | Workers fail to start in Docker | Increase `shm_size` in `docker-compose.yaml` |
+| `ProxyError` / `Unable to connect to proxy` for `htr-api`, `data-retriever` etc. | The host's Docker client passes an HTTP proxy into the containers. Internal service names are exempted with `NO_PROXY` in `docker-compose.yaml`; add any other internal host to `NO_PROXY` in the shell before `docker compose up` |
 
 ```bash
 docker compose logs -f htr-api
