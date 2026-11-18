@@ -8,10 +8,8 @@ import asyncio
 import base64
 import hashlib
 import io
-import json
 import logging
 import os
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -22,328 +20,10 @@ from PIL import Image
 from .core import HTRStandaloneProcessor
 from .database import AsyncArchXAIDatabaseHandler
 from .exceptions import HTRCoreError
+from .image_metadata import extract_metadata_from_bytes, sanitize_for_json
 from .storage import MinIOStorageHandler
 
 logger = logging.getLogger(__name__)
-
-# MIME type mapping
-MIME_TYPES = {
-    'JPEG': 'image/jpeg', 'JPG': 'image/jpeg', 'PNG': 'image/png',
-    'GIF': 'image/gif', 'TIFF': 'image/tiff', 'BMP': 'image/bmp',
-    'WEBP': 'image/webp',
-}
-
-# Bit depth mapping
-MODE_BIT_DEPTH = {
-    '1': 1, 'L': 8, 'LA': 16, 'P': 8, 'PA': 16,
-    'RGB': 24, 'RGBX': 32, 'RGBA': 32, 'CMYK': 32,
-    'YCbCr': 24, 'LAB': 24, 'HSV': 24,
-}
-
-# EXIF resolution unit mapping (standard EXIF tag 296)
-EXIF_RESOLUTION_UNIT_MAP = {
-    1: 'none',
-    2: 'inch',
-    3: 'cm',
-    4: 'mm',
-    5: 'um',
-}
-
-# Maximum allowed length for string values
-MAX_STRING_LENGTH = 10000
-
-
-def _parse_exif_datetime(exif_string: Optional[str]) -> Optional[datetime]:
-    """Parse EXIF datetime string to datetime object."""
-    if not exif_string:
-        return None
-    try:
-        parsed = datetime.strptime(exif_string, "%Y:%m:%d %H:%M:%S")
-        return parsed.replace(tzinfo=timezone.utc)
-    except ValueError:
-        logger.debug(f"Failed to parse EXIF datetime: {exif_string}")
-        return None
-
-
-def _parse_exif_resolution_unit(value: Optional[int]) -> Optional[str]:
-    """Parse EXIF resolution unit to human-readable string."""
-    if value is None:
-        return None
-    return EXIF_RESOLUTION_UNIT_MAP.get(value)
-
-
-def datetime_to_str(value: datetime) -> str:
-    """
-    Convert datetime to ISO 8601 string for JSON serialization.
-    
-    Use this when you need to serialize datetime for JSON (e.g., API responses).
-    For database storage via asyncpg, keep datetime objects as-is.
-    """
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        # Ensure timezone-aware
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.isoformat()
-    return str(value)
-
-
-def sanitize_for_json(
-    value: Any, 
-    max_length: int = MAX_STRING_LENGTH,
-    preserve_datetime: bool = True
-) -> Any:
-    """
-    Recursively sanitize any value for safe JSON serialization.
-    
-    Handles:
-    - Null bytes (0x00) which break PostgreSQL UTF-8
-    - Control characters that break JSON
-    - Binary data from EXIF
-    - Non-serializable objects
-    
-    IMPORTANT: By default, datetime objects are PRESERVED for asyncpg compatibility.
-    Use datetime_to_str() separately if you need ISO strings in JSON output.
-    
-    Args:
-        value: Any value to sanitize
-        max_length: Maximum string length to prevent oversized data
-        preserve_datetime: If True, keep datetime objects as-is (for asyncpg).
-                          If False, convert to ISO string (for JSON API responses).
-        
-    Returns:
-        JSON-safe sanitized value
-    """
-    if value is None:
-        return None
-    
-    # Handle datetime objects - PRESERVE for asyncpg compatibility
-    if isinstance(value, datetime):
-        if preserve_datetime:
-            # Keep as datetime object for asyncpg to encode properly
-            if value.tzinfo is None:
-                return value.replace(tzinfo=timezone.utc)
-            return value
-        else:
-            # Convert to ISO string for JSON serialization
-            return datetime_to_str(value)
-    
-    # Handle date objects (no time component)
-    if hasattr(value, 'date') and not isinstance(value, datetime):
-        # It's a date but not datetime - convert to string
-        return str(value)[:max_length] if value else None
-    
-    # Handle bytes - decode safely
-    if isinstance(value, bytes):
-        try:
-            # Remove null bytes and decode
-            cleaned = value.replace(b'\x00', b'')
-            return cleaned.decode('utf-8', errors='replace')[:max_length]
-        except Exception:
-            return None
-    
-    # Handle strings
-    if isinstance(value, str):
-        # Remove null bytes (invalid in UTF-8)
-        cleaned = value.replace('\x00', '')
-        # Remove other control characters except those allowed in JSON (\n, \r, \t)
-        cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', cleaned)
-        return cleaned.strip()[:max_length] if cleaned else None
-    
-    # Handle numbers
-    if isinstance(value, (int, float)):
-        # Handle NaN and Infinity which are invalid in JSON
-        if isinstance(value, float):
-            if value != value:  # NaN check
-                return None
-            if value == float('inf') or value == float('-inf'):
-                return None
-        return value
-    
-    # Handle booleans
-    if isinstance(value, bool):
-        return value
-    
-    # Handle lists/tuples
-    if isinstance(value, (list, tuple)):
-        result = []
-        for item in value:
-            sanitized = sanitize_for_json(item, max_length, preserve_datetime)
-            if sanitized is not None:
-                result.append(sanitized)
-        return result if result else None
-    
-    # Handle dictionaries
-    if isinstance(value, dict):
-        result = {}
-        for k, v in value.items():
-            # Sanitize key - must be string
-            clean_key = sanitize_for_json(k, max_length, preserve_datetime)
-            if clean_key is not None and isinstance(clean_key, str):
-                sanitized = sanitize_for_json(v, max_length, preserve_datetime)
-                if sanitized is not None:
-                    result[clean_key] = sanitized
-        return result if result else None
-    
-    # Handle other types - convert to string safely
-    try:
-        result = str(value)
-        return sanitize_for_json(result, max_length, preserve_datetime)
-    except Exception:
-        return None
-
-
-def safe_json_dumps(data: Any, max_length: int = MAX_STRING_LENGTH) -> Optional[str]:
-    """
-    Safely serialize data to JSON string for API responses.
-    
-    Use this for JSON serialization where datetime objects should be
-    converted to ISO strings (e.g., for HTTP API responses).
-    
-    For database storage via asyncpg, pass data directly to sanitize_for_json()
-    with preserve_datetime=True (the default).
-    
-    Args:
-        data: Data to serialize
-        max_length: Maximum length for string values
-        
-    Returns:
-        Valid JSON string or None if serialization fails
-    """
-    if data is None:
-        return None
-    
-    try:
-        # Sanitize with datetime converted to ISO strings for JSON
-        sanitized = sanitize_for_json(data, max_length, preserve_datetime=False)
-        
-        if sanitized is None:
-            return None
-        
-        # Serialize to JSON with ensure_ascii=False for unicode
-        return json.dumps(sanitized, ensure_ascii=False, separators=(',', ':'))
-    except Exception as e:
-        logger.warning(f"JSON serialization failed: {e}")
-        return None
-
-
-def _sanitize_string(value: Any) -> Optional[str]:
-    """
-    Legacy function - kept for backward compatibility.
-    
-    Remove null bytes and other invalid UTF-8 characters from a value,
-    returning a safe string or None.
-    """
-    if value is None:
-        return None
-    
-    sanitized = sanitize_for_json(value, preserve_datetime=False)
-    
-    if isinstance(sanitized, str):
-        return sanitized
-    
-    if sanitized is not None:
-        return str(sanitized)[:MAX_STRING_LENGTH]
-    
-    return None
-
-
-def extract_metadata_from_image(
-    img: Image.Image,
-    image_bytes: bytes,
-    original_filename: Optional[str] = None
-) -> Dict[str, Any]:
-    """Extract comprehensive metadata from a PIL Image."""
-    width, height = img.size
-    format_str = img.format or "UNKNOWN"
-    mime_type = MIME_TYPES.get(format_str.upper(), "application/octet-stream")
-    
-    extension = None
-    if original_filename:
-        ext = Path(original_filename).suffix.lower()
-        extension = ext.lstrip(".") if ext else None
-    
-    color_mode = img.mode
-    bit_depth = MODE_BIT_DEPTH.get(img.mode)
-    has_alpha = color_mode in ("RGBA", "LA", "PA") and color_mode.endswith("A")
-    
-    compression_type = format_str
-    compression_quality = None
-    
-    # EXIF extraction with proper sanitization
-    raw_exif_data = None
-    exif_make = exif_model = exif_datetime_str = exif_software = None
-    exif_datetime: Optional[datetime] = None
-    exif_orientation = exif_x_resolution = exif_y_resolution = None
-    exif_resolution_unit: Optional[str] = None
-    
-    try:
-        exif = img.getexif()
-        if exif:
-            # Build EXIF dictionary with sanitized values
-            sanitized_exif = {}
-            for k, v in exif.items():
-                clean_value = sanitize_for_json(v, preserve_datetime=False)
-                if clean_value is not None:
-                    # Limit key length too
-                    clean_key = str(k)[:100]
-                    sanitized_exif[clean_key] = clean_value
-            
-            # Serialize to JSON string for storage
-            if sanitized_exif:
-                raw_exif_data = safe_json_dumps(sanitized_exif)
-            
-            # Extract individual EXIF fields with sanitization
-            exif_make = sanitize_for_json(exif.get(271), preserve_datetime=False)
-            exif_model = sanitize_for_json(exif.get(272), preserve_datetime=False)
-            exif_datetime_str = sanitize_for_json(exif.get(306), preserve_datetime=False)
-            exif_software = sanitize_for_json(exif.get(305), preserve_datetime=False)
-            exif_datetime = _parse_exif_datetime(exif_datetime_str)
-            exif_orientation = exif.get(274)
-            
-            x_res = exif.get(282)
-            if x_res is not None:
-                try:
-                    exif_x_resolution = float(x_res)
-                except (ValueError, TypeError):
-                    pass
-            
-            y_res = exif.get(283)
-            if y_res is not None:
-                try:
-                    exif_y_resolution = float(y_res)
-                except (ValueError, TypeError):
-                    pass
-            
-            exif_resolution_unit_raw = exif.get(296)
-            exif_resolution_unit = _parse_exif_resolution_unit(exif_resolution_unit_raw)
-    except Exception as e:
-        logger.debug(f"EXIF extraction failed: {e}")
-    
-    return {
-        "file_size_bytes": len(image_bytes),
-        "image_width": width,
-        "image_height": height,
-        "mime_type": mime_type,
-        "original_filename": _sanitize_string(original_filename),
-        "original_extension": _sanitize_string(extension),
-        "exif_make": exif_make,
-        "exif_model": exif_model,
-        "exif_datetime": exif_datetime_str,
-        "exif_software": exif_software,
-        "exif_orientation": exif_orientation,
-        "exif_x_resolution": exif_x_resolution,
-        "exif_y_resolution": exif_y_resolution,
-        "exif_resolution_unit": exif_resolution_unit,
-        "color_mode": color_mode,
-        "bit_depth": bit_depth,
-        "has_alpha": has_alpha,
-        "compression_type": compression_type,
-        "compression_quality": compression_quality,
-        "raw_exif_data": raw_exif_data,  # Already a JSON string
-    }
-
 
 class HTRService:
     """High-level HTR service orchestrator."""
@@ -487,18 +167,20 @@ class HTRService:
         start_time = time.time()
         
         try:
-            # Load image
+            # Original file bytes (for metadata), RGB image (for processing)
             if isinstance(image_input, (str, Path)):
                 path = Path(image_input)
-                if original_filename is None:
-                    original_filename = path.name
-                img = Image.open(path).convert("RGB")
+                original_filename = original_filename or path.name
+                original_bytes = path.read_bytes()
             elif isinstance(image_input, bytes):
-                img = Image.open(io.BytesIO(image_input)).convert("RGB")
+                original_bytes = image_input
             elif isinstance(image_input, Image.Image):
-                img = image_input.convert("RGB")
+                buffer = io.BytesIO()
+                image_input.save(buffer, format=image_input.format or "PNG")
+                original_bytes = buffer.getvalue()
             else:
                 raise ValueError(f"Unsupported image input type: {type(image_input)}")
+            img = Image.open(io.BytesIO(original_bytes)).convert("RGB")
             
             # Calculate hash
             buffer = io.BytesIO()
@@ -523,8 +205,8 @@ class HTRService:
             if rerun:
                 await self.db.clear_image_data(file_hash)
             
-            # Extract FULL metadata BEFORE preprocessing
-            metadata = extract_metadata_from_image(img, image_bytes, original_filename)
+            # Pictures_Metadata from the ORIGINAL file (format, EXIF, ...)
+            metadata = extract_metadata_from_bytes(original_bytes, original_filename)
             
             # Preprocess image
             preprocessed_img, preprocess_method = await self._preprocess(img)
