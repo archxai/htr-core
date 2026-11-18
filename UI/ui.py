@@ -226,12 +226,11 @@ def process_image(image_path, language, doc_type, rerun, alternative):
     """
     Process image through HTR pipeline.
     
-    All languages (including Russian) go through the main API,
-    which handles:
-    1. Image segmentation (detecting text lines)
-    2. Cropping line regions
-    3. Routing cropped lines to appropriate recognition backend
-       (e.g., Russian lines → cyrillic-recognition-api)
+    All languages (including Russian) go through the main API, which runs
+    the nafrec pipeline:
+    1. Text region and line detection
+    2. Script classification (latin / cyrillic), when the language has both models
+    3. Text recognition with the matching model, in reading order
     
     Note: Processing large historical documents with many text lines can take
     several minutes. The timeout is set to 10 minutes to accommodate this.
@@ -291,7 +290,7 @@ def process_image(image_path, language, doc_type, rerun, alternative):
         if not confidence:
             lines = data.get("lines", [])
             if lines:
-                confidences = [line.get("recognition_confidence", 0) for line in lines]
+                confidences = [line["confidence"] for line in lines if isinstance(line.get("confidence"), (int, float))]
                 confidence = sum(confidences) / len(confidences) if confidences else 0.0
 
         # Get detected language
