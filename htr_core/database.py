@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import asyncpg
 
 from .exceptions import HTRDatabaseError
+from .models import PageResult
 
 logger = logging.getLogger(__name__)
 
@@ -331,140 +332,85 @@ class AsyncArchXAIDatabaseHandler:
         self,
         doc_id: int,
         pic_id: int,
-        lines: List[Any],
+        result: PageResult,
         user_chosen_language: str,
         detected_language_code: Optional[str],
-        model_ver: str,
-        confidence_score: float,
-        model_details: Optional[Dict[str, Any]] = None,
         text_origin: str = "HTR",
         inference_mode: str = "Balanced",
     ) -> int:
         """
-        Save HTR results including transcription and line data.
-        
-        FIX: segment_id is now a coordinate-based hash string (e.g. "0_0", "100_200"),
-        NOT a sequential integer index. We build a proper mapping from segment_id 
-        to segment_database_id when creating Text_Segments records.
+        Save one nafrec result: a Texts row, one Text_Segments row per region and
+        one Text_Lines row per line (linked with line_segment_id), in one transaction.
         """
         if not self.pool:
             raise HTRDatabaseError("Database pool not available")
 
+        full_text = result.text
         try:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
-                    full_text = "\n".join(line.text for line in lines if hasattr(line, 'text'))
-                    
-                    # Insert Texts record
                     text_id = await conn.fetchval(
                         '''
-                        INSERT INTO "Texts" 
-                        ("document_id", "picture_id", "original_raw_text", 
-                        "confidence_score", "user_chosen_language", "detected_language_code",
-                        "model_version", "model_details", "inference_mode", "text_origin")
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text_origin)
+                        INSERT INTO "Texts"
+                        ("document_id", "picture_id", "original_raw_text",
+                         "confidence_score", "user_chosen_language", "detected_language_code",
+                         "model_version", "model_details", "inference_mode", "text_origin")
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::inference_mode, $10::text_origin)
                         RETURNING "text_id"
                         ''',
-                        doc_id, pic_id, full_text, confidence_score,
-                        user_chosen_language, detected_language_code,
-                        model_ver,
-                        json.dumps(model_details) if model_details else None,
-                        inference_mode, text_origin
+                        doc_id, pic_id, full_text,
+                        result.confidence,
+                        (user_chosen_language or "")[:10] or None,
+                        (detected_language_code or "")[:10] or None,
+                        (result.model_version or "unknown")[:200],
+                        json.dumps(result.model_details, ensure_ascii=False, default=str)
+                        if result.model_details else None,
+                        inference_mode, text_origin,
                     )
-                    
-                    logger.debug(f"Created Texts record: text_id={text_id}")
-                    
-                    # Build mapping: segment_id (string hash) -> segment_db_id (int)
-                    # Group lines by their segment_id
-                    segments_map: Dict[str, List[Any]] = {}
-                    for line in lines:
-                        seg_id = getattr(line, 'segment_id', None)
-                        # Handle None, empty string, or invalid segment_id
-                        if seg_id is None or seg_id == '' or str(seg_id) == 'None':
-                            seg_id = 'default'
-                        else:
-                            seg_id = str(seg_id)
-                        
-                        if seg_id not in segments_map:
-                            segments_map[seg_id] = []
-                        segments_map[seg_id].append(line)
-                    
-                    logger.debug(f"Unique segment_ids found: {list(segments_map.keys())}")
-                    logger.debug(f"Lines per segment_id: {{k: len(v) for k, v in segments_map.items()}}")
-                    
-                    # Insert Text_Segments records and build seg_id -> DB_id mapping
-                    segment_id_map: Dict[str, int] = {}  # string segment_id -> database segment_id
-                    
-                    for seg_idx, (seg_id, seg_lines) in enumerate(sorted(segments_map.items())):
-                        first_line = seg_lines[0]
-                        bbox_xmin = bbox_ymin = bbox_xmax = bbox_ymax = None
-                        polygon_coords = getattr(first_line, 'region_polygon', None)
-                        if polygon_coords and len(polygon_coords) >= 4:
-                            xs = [c[0] for c in polygon_coords]
-                            ys = [c[1] for c in polygon_coords]
-                            bbox_xmin, bbox_ymin = min(xs), min(ys)
-                            bbox_xmax, bbox_ymax = max(xs), max(ys)
-                        
-                        seg_confidence = sum(
-                            getattr(l, 'recognition_confidence', confidence_score) for l in seg_lines
-                        ) / len(seg_lines) if seg_lines else 0
-                        
-                        segment_db_id = await conn.fetchval(
+
+                    segment_db_ids: Dict[str, int] = {}
+                    for region in result.regions:
+                        xmin, ymin, xmax, ymax = region.bbox or (None, None, None, None)
+                        segment_db_ids[str(region.region_number)] = await conn.fetchval(
                             '''
                             INSERT INTO "Text_Segments"
                             ("text_id", "segment_number", "category", "confidence_score",
-                            "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax",
-                            "polygon_coords", "line_count")
+                             "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax",
+                             "polygon_coords", "line_count")
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                             RETURNING "segment_id"
                             ''',
-                            text_id, seg_idx + 1, 'text_region', seg_confidence,
-                            bbox_xmin, bbox_ymin, bbox_xmax, bbox_ymax,
-                            json.dumps(polygon_coords) if polygon_coords else None,
-                            len(seg_lines)
+                            text_id, region.region_number, region.category,
+                            region.detection_confidence,
+                            xmin, ymin, xmax, ymax,
+                            json.dumps(region.polygon) if region.polygon else None,
+                            region.line_count,
                         )
-                        # Store the mapping: original segment_id string -> database segment_id int
-                        segment_id_map[seg_id] = segment_db_id
-                    
-                    logger.debug(f"Created {len(segment_id_map)} segments: {segment_id_map}")
-                    
-                    # Insert Text_Lines
-                    for line_num, line in enumerate(lines, start=1):
-                        polygon = getattr(line, 'polygon', None)
-                        polygon_json = json.dumps(polygon) if polygon else None
-                        orientation = getattr(line, 'orientation', 'upright') or 'upright'
-                        line_confidence = getattr(line, 'recognition_confidence', confidence_score)
-                        line_text = getattr(line, 'text', '') or ''
-                        
-                        bbox = getattr(line, 'bbox', None)
-                        bbox_xmin = bbox_ymin = bbox_xmax = bbox_ymax = None
-                        if bbox and len(bbox) >= 4:
-                            bbox_xmin, bbox_ymin, bbox_xmax, bbox_ymax = bbox
-                        
-                        # Get segment FK from segment_id mapping
-                        # FIX: Use the string segment_id to look up the database segment_id
-                        line_segment_id = None
-                        seg_id = getattr(line, 'segment_id', None)
-                        if seg_id is not None and str(seg_id) != 'None' and str(seg_id) != '':
-                            seg_id_str = str(seg_id)
-                            line_segment_id = segment_id_map.get(seg_id_str)
-                        
-                        await conn.execute(
-                            '''
-                            INSERT INTO "Text_Lines"
-                            ("text_id", "line_number", "line_text", "confidence_score",
-                            "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax",
-                            "polygon_coords", "orientation", "line_segment_id")
-                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text_line_orientation, $11)
-                            ''',
-                            text_id, line_num, line_text, line_confidence,
-                            bbox_xmin, bbox_ymin, bbox_xmax, bbox_ymax,
-                            polygon_json, orientation, line_segment_id
-                        )
-                    
-                    logger.info(f"Saved HTR results: text_id={text_id}, {len(lines)} lines, {len(segment_id_map)} segments")
+
+                    await conn.executemany(
+                        '''
+                        INSERT INTO "Text_Lines"
+                        ("text_id", "line_number", "line_text", "confidence_score",
+                         "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax",
+                         "polygon_coords", "orientation", "line_segment_id")
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text_line_orientation, $11)
+                        ''',
+                        [
+                            (
+                                text_id, line.line_number, line.text, line.recognition_confidence,
+                                *line.bbox,
+                                json.dumps(line.polygon) if line.polygon else None,
+                                line.orientation,  # NULL: nafrec does not report orientation
+                                segment_db_ids.get(line.segment_id) if line.segment_id else None,
+                            )
+                            for line in result.lines
+                        ],
+                    )
+
+                    logger.info(f"Saved HTR results: text_id={text_id}, {len(result.lines)} lines, "
+                                f"{len(segment_db_ids)} segments")
                     return text_id
-                    
+
         except Exception as e:
             logger.error(f"Failed to save HTR results: {e}")
             raise HTRDatabaseError(f"Failed to save HTR results: {e}") from e

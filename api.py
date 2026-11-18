@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from htr_core.config import LANGUAGE_MAP, _load_languages
+from htr_core.config import INFERENCE_MODES, LANGUAGE_MAP, _load_languages, primary_model
 from htr_core.service import HTRService
 
 # =============================================================================
@@ -65,10 +65,13 @@ class LineResultSummary(BaseModel):
     model_config = ConfigDict(frozen=True)
     line_number: int
     text: str
-    confidence: float
-    orientation: Optional[str] = "upright"
+    confidence: Optional[float] = None              # text recognition confidence
+    detection_confidence: Optional[float] = None    # line detection confidence
+    orientation: Optional[str] = None               # not reported by nafrec
     bbox: Optional[Tuple[int, int, int, int]] = None
-    segment_id: Optional[str] = None
+    segment_id: Optional[str] = None                # region number (reading order)
+    script: Optional[str] = None                    # latin / cyrillic (script classification)
+    script_confidence: Optional[float] = None
 
 
 class HTRProcessResponse(BaseModel):
@@ -86,6 +89,7 @@ class HTRProcessResponse(BaseModel):
     regions_detected: int = 0
     lines: List[LineResultSummary] = []
     model_version: Optional[str] = None
+    model_details: Optional[Dict[str, Any]] = None
     language: Optional[str] = None
     inference_mode: Optional[str] = None
     preprocessing_enabled: bool = False
@@ -105,6 +109,7 @@ class HealthResponse(BaseModel):
     languages: List[str]
     db_available: bool
     storage_available: bool
+    engines_running: List[str] = []
     public_url: Optional[str] = None
 
 
@@ -114,28 +119,27 @@ class LanguageInfo(BaseModel):
     name: str
     repo_id: Optional[str] = None
     description: Optional[str] = None
+    models: Dict[str, str] = {}
 
 
-# Global service management
-_services: Dict[str, HTRService] = {}
-_services_started: Dict[str, bool] = {}
+# Global service management: one HTRService for all languages and modes;
+# nafrec engines (per language + mode) are started on demand inside it.
+_service: Optional[HTRService] = None
+_service_started = False
+_service_lock = asyncio.Lock()
 _public_url: Optional[str] = None
 
 
-def get_htr_service(
-    lang: _LangLiteralType = Query(..., description="Language of the text"),
-    mode: Literal["Fast", "Balanced", "Accurate"] = Query("Balanced", description="Inference confidence mode"),
-) -> HTRService:
-    """Get or create an HTR service instance."""
-    lang_code = lang.lower()
-    service_key = f"{lang_code}:{mode}"
-    
-    if service_key not in _services:
-        logger.info(f"Creating new HTR service for language '{lang_code}' with mode '{mode}'")
-        _services[service_key] = HTRService(language=lang_code, mode=mode)
-        _services_started[service_key] = False
-    
-    return _services[service_key]
+async def get_started_service() -> HTRService:
+    """Create and start the HTR service on first use."""
+    global _service, _service_started
+    async with _service_lock:
+        if _service is None:
+            _service = HTRService()
+        if not _service_started:
+            await _service.start()
+            _service_started = True
+    return _service
 
 
 @asynccontextmanager
@@ -180,15 +184,17 @@ async def lifespan(app: FastAPI):
             pass
     
     logger.info("Shutting down HTR API server...")
-    for service_key, service in _services.items():
+    global _service, _service_started
+    if _service is not None:
         try:
-            if _services_started.get(service_key, False):
-                await service.stop()
+            if _service_started:
+                await _service.stop()
+            else:
+                await _service.registry.close_all()
         except Exception as e:
-            logger.error(f"Error stopping service {service_key}: {e}")
-    
-    _services.clear()
-    _services_started.clear()
+            logger.error(f"Error stopping HTR service: {e}")
+    _service = None
+    _service_started = False
     _public_url = None
     logger.info("HTR API server shutdown complete")
 
@@ -217,12 +223,13 @@ async def root():
 async def health_check():
     db_available = False
     storage_available = False
-    
+    engines: List[str] = []
+
     try:
-        if _services:
-            service = list(_services.values())[0]
-            db_available = service.db.is_available
-            storage_available = True
+        if _service is not None:
+            db_available = _service.db.is_available
+            storage_available = _service_started
+            engines = _service.registry.running
     except Exception as e:
         logger.warning(f"Health check error: {e}")
     
@@ -234,6 +241,7 @@ async def health_check():
         db_available=db_available,
         storage_available=storage_available,
         public_url=_public_url,
+        engines_running=engines,
     )
 
 
@@ -241,19 +249,14 @@ async def health_check():
 async def list_languages():
     """List all available languages with their configurations."""
     languages = []
+    model_fields = ("recognition_model", "cyrillic_recognition_model", "ppocr_model")
     for lang_code, config in LANGUAGE_MAP.items():
-        if isinstance(config, dict):
-            repo_id = config.get("repo")
-            description = config.get("description")
-        else:
-            repo_id = config
-            description = None
-        
         languages.append(LanguageInfo(
             code=lang_code,
             name=lang_code.capitalize(),
-            repo_id=repo_id,
-            description=description
+            repo_id=primary_model(config),
+            description=config.get("description"),
+            models={k: config[k] for k in model_fields if config.get(k)},
         ))
     
     return languages
@@ -267,7 +270,7 @@ async def process_image(
     doc_type: str = Query("Historical_Manuscript", description="Document category for database"),
     rerun: bool = Query(False, description="Force re-process"),
     alternative: bool = Query(False, description="Allow storing new results"),
-    merge_lines: bool = Query(True, description="Merge overlapping line detections"),
+    merge_lines: bool = Query(True, description="Deprecated, ignored: nafrec always merges overlapping line detections"),
 ):
     start_time = time.time()
     
@@ -277,16 +280,6 @@ async def process_image(
         if lang_code not in LANGUAGE_MAP:
             raise HTTPException(status_code=400, detail=f"Invalid language: {lang}. Available: {list(LANGUAGE_MAP.keys())}")
         
-        # Get or create service
-        service_key = f"{lang_code}:{mode}"
-
-        if service_key not in _services:
-            logger.info(f"Creating new HTR service for language '{lang_code}' with mode '{mode}'")
-            _services[service_key] = HTRService(language=lang_code, mode=mode)
-            _services_started[service_key] = False
-
-        service = _services[service_key]
-
         # Validate file type
         if not file.content_type or not file.content_type.startswith('image/'):
             raise HTTPException(status_code=400, detail=f"Invalid file type: {file.content_type}")
@@ -306,15 +299,13 @@ async def process_image(
         
         logger.info(f"Processing: file={file.filename}, size={len(image_bytes):,} bytes, lang={lang}, mode={mode}")
         
-        # Ensure service is started before processing
-        if not _services_started.get(service_key, False):
-            logger.info(f"Starting service {service_key}")
-            await service.start()
-            _services_started[service_key] = True
-        
+        service = await get_started_service()
+
         # Process image
         result = await service.process_image(
             image_input=image_bytes,
+            language=lang_code,
+            mode=mode,
             doc_type=doc_type,
             alternative=alternative,
             merge_lines=merge_lines,
@@ -327,12 +318,15 @@ async def process_image(
         if "lines" in result:
             for line_data in result.get("lines", []):
                 lines.append(LineResultSummary(
-                    line_number=len(lines) + 1,
+                    line_number=line_data.get("line_number", len(lines) + 1),
                     text=line_data.get("text", ""),
-                    confidence=line_data.get("confidence", 0.0),
-                    orientation=line_data.get("orientation", "upright"),
+                    confidence=line_data.get("confidence"),
+                    detection_confidence=line_data.get("detection_confidence"),
+                    orientation=line_data.get("orientation"),
                     bbox=line_data.get("bbox"),
                     segment_id=line_data.get("segment_id"),
+                    script=line_data.get("script"),
+                    script_confidence=line_data.get("script_confidence"),
                 ))
         
         elapsed_ms = (time.time() - start_time) * 1000
@@ -350,6 +344,7 @@ async def process_image(
             regions_detected=result.get("regions_detected", 0),
             lines=lines,
             model_version=result.get("model_version"),
+            model_details=result.get("model_details"),
             language=result.get("language"),
             inference_mode=result.get("inference_mode"),
             preprocessing_enabled=result.get("preprocessing_enabled", False),

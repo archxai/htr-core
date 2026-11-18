@@ -2,7 +2,12 @@
 """
 HTR Service - Pipeline Orchestrator
 ====================================
+
+image -> metadata -> preprocessing (image-enhance) -> storage + DB records
+      -> nafrec (detection, script classification, recognition, reading order)
+      -> language detection (langdetect) -> DB results -> boxed image
 """
+from __future__ import annotations
 
 import asyncio
 import base64
@@ -10,38 +15,45 @@ import hashlib
 import io
 import logging
 import os
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import httpx
 from PIL import Image
 
-from .core import HTRStandaloneProcessor
+from .config import INFERENCE_MODES, TMP_DIR, get_language_config
 from .database import AsyncArchXAIDatabaseHandler
+from .engine import EngineRegistry, build_page_result
 from .exceptions import HTRCoreError
 from .image_metadata import extract_metadata_from_bytes, sanitize_for_json
+from .models import PageResult
 from .storage import MinIOStorageHandler
+from .visualization import generate_visualization
 
 logger = logging.getLogger(__name__)
 
+PREPROCESSING_VERSION = "1.0"
+
+
 class HTRService:
-    """High-level HTR service orchestrator."""
-    
-    def __init__(self, language: str, device: Optional[str] = None, mode: str = "Balanced"):
-        self.language = language.lower()
-        self.mode = mode
-        self.processor = HTRStandaloneProcessor(language, device, mode)
+    """
+    High-level HTR service. One instance serves all languages and inference
+    modes; nafrec engines are started on demand by the EngineRegistry.
+    """
+
+    def __init__(self, registry: Optional[EngineRegistry] = None):
+        self.registry = registry or EngineRegistry()
         self.db = AsyncArchXAIDatabaseHandler()
         self.storage = MinIOStorageHandler()
-        self.lock = asyncio.Lock()
         self.http: Optional[httpx.AsyncClient] = None
-        
+
         self.langdetect_url = os.getenv('LANGDETECT_ENDPOINT', 'http://langdetect-archxai/detectlanguage')
         self.preprocess_url = os.getenv('PREPROCESS_URL', 'http://image-enhance-archxai/preprocess')
         self.preprocessing_method = os.getenv('PREPROCESSING_METHOD', 'auto')
-        
-        logger.info(f"HTRService initialized for language '{language}', mode '{mode}'")
+        self.preprocess_timeout = float(os.getenv('PREPROCESS_TIMEOUT', '30'))
 
     async def start(self) -> None:
         """Initialize connections and resources."""
@@ -51,120 +63,112 @@ class HTRService:
         logger.info("HTR service started")
 
     async def stop(self) -> None:
-        """Cleanup resources."""
+        """Cleanup resources (also stops all nafrec workers)."""
         if self.http:
             await self.http.aclose()
             self.http = None
         await self.db.disconnect()
-        await self.processor.close()
+        await self.registry.close_all()
         logger.info("HTR service stopped")
 
     @staticmethod
     def calculate_sha256(data: bytes) -> str:
         return hashlib.sha256(data).hexdigest()
 
+    # ------------------------------------------------------------------
+    # External services
+    # ------------------------------------------------------------------
+
     async def _preprocess(self, img: Image.Image) -> Tuple[Image.Image, str]:
-        """Preprocess image using external image-enhance service."""
-        if not self.http:
+        """Preprocess image using the image-enhance service ("none" = not preprocessed)."""
+        if not self.http or self.preprocessing_method == "none":
             return img, "none"
-            
         try:
             buffer = io.BytesIO()
             img.save(buffer, format='JPEG', quality=95)
-            image_bytes = buffer.getvalue()
-            image_b64 = base64.b64encode(image_bytes).decode()
-            
+            image_b64 = base64.b64encode(buffer.getvalue()).decode()
+
             response = await self.http.post(
                 self.preprocess_url,
                 json={"image_base64": image_b64, "method": self.preprocessing_method},
-                timeout=30.0
+                timeout=self.preprocess_timeout,
             )
             response.raise_for_status()
-            
             result = response.json()
-            method_used = result.get("method_used", "auto")
-            preprocessed_b64 = result.get("preprocessed_base64", image_b64)
-            preprocessed_bytes = base64.b64decode(preprocessed_b64)
-            preprocessed_img = Image.open(io.BytesIO(preprocessed_bytes))
-            
+            method_used = result.get("method_used", self.preprocessing_method)
+            preprocessed_b64 = result.get("preprocessed_base64")
+            if not preprocessed_b64 or method_used == "none":
+                return img, "none"
+            preprocessed = Image.open(io.BytesIO(base64.b64decode(preprocessed_b64))).convert("RGB")
             logger.info(f"Preprocessed image using method: {method_used}")
-            return preprocessed_img, method_used
-            
+            return preprocessed, method_used
         except Exception as e:
             logger.warning(f"Preprocessing failed: {e}, using original image")
             return img, "none"
 
     async def _detect(self, text: str) -> Dict[str, float]:
-        """
-        Detect language of transcribed text via langdetect service.
-        
-        Returns:
-            Dict of {lang_code: confidence} sorted by confidence descending.
-            Example: {"fi": 0.88, "en": 0.08, "sv": 0.03}
-        """
+        """Language detection via the langdetect (fastText) service: {code: confidence}."""
         if not self.http or not text or not text.strip():
-            logger.debug("Skipping language detection: empty text or no HTTP client")
             return {}
-        
         try:
-            logger.info(f"Calling langdetect service at {self.langdetect_url}")
-            
-            response = await self.http.post(
-                self.langdetect_url,
-                json={"text": text[:10000]},  # Limit text length
-                timeout=30.0
-            )
+            response = await self.http.post(self.langdetect_url, json={"text": text[:10000]}, timeout=30.0)
             response.raise_for_status()
             result = response.json()
-            
-            # Validate response format
             if not isinstance(result, dict):
                 logger.warning(f"Language detection returned non-dict: {type(result)}")
                 return {}
-            
-            # Filter to only valid language codes with numeric confidence
             detections = {}
             for lang_code, confidence in result.items():
                 if not isinstance(lang_code, str) or not lang_code.isalpha() or len(lang_code) > 10:
                     continue
-                if not isinstance(confidence, (int, float)):
-                    continue
-                conf = float(confidence)
-                if 0 <= conf <= 1:
-                    detections[lang_code] = conf
-            
-            # Sort by confidence (descending) - highest confidence first
-            detections = dict(sorted(detections.items(), key=lambda x: x[1], reverse=True))
-            
-            if not detections:
-                logger.warning("No valid language detections found in response")
-                return {}
-            
-            logger.info(f"Detected languages: {detections}")
-            return detections
-            
-        except httpx.TimeoutException:
-            logger.warning(f"Language detection timed out after 30s")
-            return {}
-        except httpx.HTTPStatusError as e:
-            logger.warning(f"Language detection HTTP error: {e.response.status_code}")
-            return {}
+                if isinstance(confidence, (int, float)) and 0 <= float(confidence) <= 1:
+                    detections[lang_code] = float(confidence)
+            return dict(sorted(detections.items(), key=lambda x: x[1], reverse=True))
         except Exception as e:
             logger.warning(f"Language detection failed: {e}")
             return {}
 
+    # ------------------------------------------------------------------
+    # Inference
+    # ------------------------------------------------------------------
+
+    async def _run_nafrec(self, image: Image.Image, language: str, mode: str) -> PageResult:
+        """Run nafrec on an image. nafrec reads images from disk, so a temporary PNG is written."""
+        fd, path = tempfile.mkstemp(suffix=".png", prefix="htr_", dir=TMP_DIR)
+        os.close(fd)
+        try:
+            await asyncio.to_thread(image.save, path, format="PNG", compress_level=1)
+            async with self.registry.use(language, mode) as engine:
+                result = await asyncio.to_thread(engine.process, path)
+                return build_page_result(result, language=language, mode=mode, engine=engine)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     async def process_image(
         self,
         image_input: Union[str, Path, bytes, Image.Image],
+        language: str = "finnish",
+        mode: str = "Balanced",
         doc_type: str = "Historical_Manuscript",
         alternative: bool = False,
         merge_lines: bool = True,
         rerun: bool = False,
         original_filename: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Process a single image through the HTR pipeline."""
-        import time
+        """
+        Process a single image through the HTR pipeline.
+
+        merge_lines is accepted for API compatibility only: nafrec always merges
+        overlapping line detections (line_iou / line_overlap_threshold options).
+        """
         start_time = time.time()
+        language = language.lower()
+        lang_config = get_language_config(language)
+        if mode not in INFERENCE_MODES:
+            raise ValueError(f"Invalid mode {mode!r}, expected one of {INFERENCE_MODES}")
         doc_id: Optional[int] = None
 
         try:
@@ -182,178 +186,121 @@ class HTRService:
             else:
                 raise ValueError(f"Unsupported image input type: {type(image_input)}")
             img = Image.open(io.BytesIO(original_bytes)).convert("RGB")
-            
-            # Calculate hash
+
+            # Hash of the stored (JPEG q95) image: unchanged from earlier htr-core
+            # versions so that existing database entries are still found.
             buffer = io.BytesIO()
             img.save(buffer, format='JPEG', quality=95)
             image_bytes = buffer.getvalue()
             file_hash = self.calculate_sha256(image_bytes)
-            
-            # Check cache
+
             if not rerun and not alternative:
                 existing_text = await self.db.get_transcription(file_hash)
                 if existing_text:
                     logger.info(f"Cache hit for {file_hash}")
-                    return {
-                        "status": "cached",
-                        "text": existing_text,
-                        "hash": file_hash,
-                        "confidence": None,
-                        "cached": True
-                    }
-            
-            # Clear existing data if rerun
+                    return {"status": "cached", "text": existing_text, "hash": file_hash,
+                            "confidence": None, "cached": True}
+
             if rerun:
                 await self.db.clear_image_data(file_hash)
-            
+
             # Pictures_Metadata from the ORIGINAL file (format, EXIF, ...)
             metadata = extract_metadata_from_bytes(original_bytes, original_filename)
-            
-            # Preprocess image
+
             preprocessed_img, preprocess_method = await self._preprocess(img)
-            
-            # Add preprocessing info to metadata
             metadata["preprocessing_method"] = preprocess_method
             preprocessed_storage_key = None
-            
             if preprocess_method != "none":
-                # NOTE: datetime objects are kept as-is for asyncpg compatibility
-                # Do NOT convert to string before storing to database
                 metadata["preprocessed_at"] = datetime.now(timezone.utc)
-                metadata["preprocessing_version"] = "1.0"
-                preprocessed_buffer = io.BytesIO()
-                preprocessed_img.save(preprocessed_buffer, format='JPEG', quality=95)
-                preprocessed_bytes = preprocessed_buffer.getvalue()
-                preprocessed_storage_key = self.storage.upload_image(preprocessed_bytes, f"{file_hash}_preprocessed")
-                metadata["preprocessed_image_path"] = preprocessed_storage_key
-            else:
-                metadata["preprocessed_image_path"] = None
-            
-            # Upload original to MinIO (AFTER metadata extraction, BEFORE DB)
+                metadata["preprocessing_version"] = PREPROCESSING_VERSION
+                pre_buffer = io.BytesIO()
+                preprocessed_img.save(pre_buffer, format='JPEG', quality=95)
+                preprocessed_storage_key = self.storage.upload_image(
+                    pre_buffer.getvalue(), f"{file_hash}_preprocessed")
+            metadata["preprocessed_image_path"] = preprocessed_storage_key
+            inference_img = preprocessed_img if preprocess_method != "none" else img
+
             storage_key = self.storage.upload_image(image_bytes, file_hash)
-            
-            # Sanitize metadata for database - PRESERVE datetime objects
-            # asyncpg will handle datetime encoding to PostgreSQL TIMESTAMPTZ
-            sanitized_metadata = sanitize_for_json(metadata, preserve_datetime=True)
-            
-            # Initialize document with sanitized metadata
+
             doc_id, pic_id = await self.db.initialize_document(
                 doc_type=doc_type,
                 storage_key=storage_key,
                 file_hash=file_hash,
                 archive_origin='htr-core',
                 collection_type=doc_type,
-                metadata=sanitized_metadata,
-                force_new_picture=alternative
+                metadata=sanitize_for_json(metadata, preserve_datetime=True) or {},
+                force_new_picture=alternative,
             )
-            
-            # Run HTR inference
-            async with self.lock:
-                lines, confidence, metrics = await self.processor.process_async(
-                    preprocessed_img if preprocess_method != "none" else img,
-                    merge_lines=merge_lines
-                )
-            
-            # Get model metadata
-            model_metadata = self.processor.get_model_metadata()
-            logger.info(f"Model metadata keys: {model_metadata.keys() if model_metadata else 'None'}")
-            
-            # Get model version - try multiple keys
-            model_version = model_metadata.get("model_id") or model_metadata.get("repo_id") or "unknown"
-            logger.info(f"Model version extracted: {model_version}")
-            
-            # Build full text from recognized lines
-            full_text = "\n".join(line.text for line in lines if hasattr(line, 'text'))
-            
-            # Detect language via external service
+
+            # nafrec: detection -> (script classification) -> recognition
+            page = await self._run_nafrec(inference_img, language, mode)
+            full_text = page.text
+
+            # Language: fastText langdetect service (with confidences); nafrec's
+            # own py3langid result (no confidence) is the fallback.
             lang_detections = await self._detect(full_text)
-            
-            # Extract primary detected language (highest confidence)
-            detected_lang = None
-            if lang_detections:
-                detected_lang = max(lang_detections.items(), key=lambda x: x[1])[0]
-            logger.info(
-                f"Language detection complete: detected={detected_lang}, "
-                f"confidences={lang_detections}"
-            )
-            
-            # Save HTR results
+            detected_lang = next(iter(lang_detections), None) or page.language
+
             text_id = await self.db.save_htr_results(
                 doc_id=doc_id,
                 pic_id=pic_id,
-                lines=lines,
-                user_chosen_language=self.language,
+                result=page,
+                user_chosen_language=lang_config["db_language"],
                 detected_language_code=detected_lang,
-                model_ver=model_version,
-                confidence_score=confidence,
-                model_details=model_metadata,
                 text_origin="HTR",
-                inference_mode=self.mode
+                inference_mode=mode,
             )
-            
-            # Save detected languages to Text_Language_Detections table
             if lang_detections:
                 await self.db.save_detected_languages(text_id, lang_detections)
-                logger.info(f"Saved {len(lang_detections)} language detections for text_id={text_id}")
-            
-            # Generate and upload visualization
-            segments = metrics.get('segments', [])
-            boxed_img = self.processor.generate_visualization(
-                preprocessed_img if preprocess_method != "none" else img,
-                lines,
-                segments
-            )
+
+            boxed_img = await asyncio.to_thread(
+                generate_visualization, inference_img, page.lines, page.regions)
             boxed_key = self.storage.upload_boxed_image(boxed_img, file_hash)
             await self.db.update_boxed_image_path(pic_id, boxed_key)
             await self.db.update_status(doc_id, "Completed", "Finished", text_id=text_id)
-            
+
             elapsed = (time.time() - start_time) * 1000
-            
-            # For API response, convert datetime to ISO string
-            response_metadata = sanitize_for_json(metadata, preserve_datetime=False)
-            
-            result = {
+            logger.info(
+                f"Processed {file_hash}: {len(page.lines)} lines, confidence={page.confidence}, "
+                f"time={elapsed:.0f}ms, detected_lang={detected_lang}")
+
+            return {
                 "status": "success",
                 "text": full_text,
-                "confidence": confidence,
+                "confidence": page.confidence,
                 "hash": file_hash,
                 "storage_key": storage_key,
                 "preprocessed_storage_key": preprocessed_storage_key,
                 "boxed_image_key": boxed_key,
                 "doc_id": doc_id,
                 "text_id": text_id,
-                "regions_detected": len(set(
-                    l.segment_id for l in lines
-                    if hasattr(l, 'segment_id') and l.segment_id
-                )),
+                "regions_detected": len(page.regions),
                 "lines": [
                     {
-                        "text": l.text if hasattr(l, 'text') else "",
-                        "confidence": l.recognition_confidence if hasattr(l, 'recognition_confidence') else 0.0,
-                        "bbox": l.bbox if hasattr(l, 'bbox') else None,
-                        "orientation": l.orientation if hasattr(l, 'orientation') else "upright",
-                        "segment_id": l.segment_id if hasattr(l, 'segment_id') else None,
+                        "line_number": l.line_number,
+                        "text": l.text,
+                        "confidence": l.recognition_confidence,
+                        "detection_confidence": l.detection_confidence,
+                        "bbox": l.bbox,
+                        "orientation": l.orientation,
+                        "segment_id": l.segment_id,
+                        "script": l.script,
+                        "script_confidence": l.script_confidence,
                     }
-                    for l in lines
+                    for l in page.lines
                 ],
-                "model_version": model_version,
-                "language": self.language,
-                "inference_mode": self.mode,
+                "model_version": page.model_version,
+                "model_details": page.model_details,
+                "language": language,
+                "inference_mode": mode,
                 "preprocessing_enabled": preprocess_method != "none",
                 "preprocessing_method": preprocess_method,
                 "detected_languages": lang_detections,
                 "detected_language_code": detected_lang,
                 "processing_time_ms": elapsed,
-                "image_metadata": response_metadata  # ISO strings for API response
+                "image_metadata": sanitize_for_json(metadata, preserve_datetime=False),
             }
-            
-            logger.info(
-                f"Processed {file_hash}: {len(lines)} lines, "
-                f"confidence={confidence:.3f}, time={elapsed:.0f}ms, "
-                f"detected_lang={detected_lang}"
-            )
-            return result
-            
+
         except Exception as e:
             logger.exception(f"HTR processing failed: {e}")
             if doc_id is not None:

@@ -1,107 +1,74 @@
 # htr_core/config.py
+"""
+Configuration for htr-core.
+
+All inference is done by nafrec (https://github.com/Kansallisarkisto-AI/nafrec).
+This module only describes *which* models nafrec should use for each language
+profile and how the htr-core inference modes map to nafrec options.
+
+languages.json format
+---------------------
+Keys starting with "_" are not languages. "_shared" holds the models that are
+shared by all languages:
+
+    {
+      "_shared": {
+        "detection_model": "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl",
+        "detection_model_file": "checkpoint_best_total.pth",
+        "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier"
+      },
+      "finnish": {
+        "description": "...",
+        "recognition_model": "Kansallisarkisto/multicentury-htr-model"
+      },
+      "russian": {
+        "cyrillic_recognition_model": "Kansallisarkisto/cyrillic-large-handwritten"
+      }
+    }
+
+Every model value is either a Hugging Face repo id or a local path. See
+addinglanguages.md for all supported fields.
+"""
 from __future__ import annotations
 
 import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict
-
-from . import gpu # Import GPU-moduuli
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger("htr_core.config")
 
-# ... (Säilytä kaikki SEGMENTATION-asetukset ennallaan) ...
-SEGMENTATION_MAX_SIZE = 768
-SEGMENTATION_CONFIDENCE_THRESHOLD = 0.15
-SEGMENTATION_LINE_PERCENTAGE_THRESHOLD = 7e-05
-SEGMENTATION_REGION_PERCENTAGE_THRESHOLD = 7e-05
-SEGMENTATION_LINE_IOU = 0.3
-SEGMENTATION_REGION_IOU = 0.3
-SEGMENTATION_LINE_OVERLAP_THRESHOLD = 0.5
-SEGMENTATION_REGION_OVERLAP_THRESHOLD = 0.5
-SEGMENTATION_CLASS_ID_REGION = 1
-SEGMENTATION_CLASS_ID_LINE = 2
-
 # =============================================================================
-# Recognition configuration (DYNAMIC)
+# Inference modes
 # =============================================================================
 
-# Perusbatch-koko .env-tiedostosta
-_BASE_BATCH_SIZE = int(os.getenv("HTR_BATCH_SIZE", "10"))
+# htr-core inference mode -> RF-DETR detection confidence threshold
+# (nafrec option `confidence_threshold`). These are the values htr-core used
+# before nafrec; nafrec's own default (0.15) equals "Balanced".
+MODE_CONFIDENCE_THRESHOLDS: Dict[str, float] = {
+    "Fast": 0.18,
+    "Balanced": 0.15,
+    "Accurate": 0.12,
+}
+INFERENCE_MODES = tuple(MODE_CONFIDENCE_THRESHOLDS)
 
-def get_dynamic_batch_size(device: str = "cpu") -> int:
-    """Laskee optimaalisen batch-koon laitteen muistin perusteella."""
-    return gpu.calculate_adaptive_batch_size(_BASE_BATCH_SIZE, device)
-
-# Takaisin yhteensopivuus: käytetään perusarvoa, mutta koodi kutsuu get_dynamic_batch_size()
-RECOGNITION_BATCH_SIZE = _BASE_BATCH_SIZE
-HTR_BATCH_SIZE = _BASE_BATCH_SIZE
-
-RECOGNITION_IMG_HEIGHT = int(os.getenv("RECOGNITION_IMG_HEIGHT", "192"))
-RECOGNITION_IMG_WIDTH = int(os.getenv("RECOGNITION_IMG_WIDTH", "1024"))
-RECOGNITION_MAX_LENGTH = int(os.getenv("RECOGNITION_MAX_LENGTH", "128"))
-CONFIDENCE_RETRY_THRESHOLD = float(os.getenv("CONFIDENCE_RETRY_THRESHOLD", "0.15"))
-
-ONNX_THREADS = int(os.getenv("ONNX_THREADS", str(min(8, max(1, os.cpu_count() or 1)))))
-
-if HTR_BATCH_SIZE < 1:
-    raise ValueError("HTR_BATCH_SIZE / RECOGNITION_BATCH_SIZE must be at least 1")
-
-
-IMAGE_ENHANCE_URL = os.getenv(
-    "IMAGE_ENHANCE_URL",
-    "http://image-enhance-archxai/enhance",
-)
-
-IMAGE_ENHANCE_TIMEOUT = float(
-    os.getenv("IMAGE_ENHANCE_TIMEOUT", "10")
-)
-
+# Texts.user_chosen_language is VARCHAR(10) in db-core.
+DB_LANGUAGE_MAX_LENGTH = 10
 
 # =============================================================================
-# Detection model
+# Shared models (defaults; can be overridden in languages.json "_shared")
 # =============================================================================
 
-DEFAULT_DETECTION_REPO_ID = (
-    "Kansallisarkisto/"
-    "rfdetr-textline-textregion-detection-2xl"
-)
-
-DEFAULT_DETECTION_FILENAME = (
-    "checkpoint_best_total.pth"
-)
-
+DEFAULT_SHARED_MODELS: Dict[str, Any] = {
+    "detection_model": "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl",
+    "detection_model_file": "checkpoint_best_total.pth",
+    "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier",
+    "script_classification_model_file": None,  # None = the only .pt/.pth file in the repo
+}
 
 # =============================================================================
-# Preprocessing service
-# =============================================================================
-
-PREPROCESSING_ENABLED = (
-    os.getenv(
-        "PREPROCESSING_ENABLED",
-        "true",
-    ).lower()
-    == "true"
-)
-
-PREPROCESS_URL = os.getenv(
-    "PREPROCESS_URL",
-    "http://image-enhance-archxai/preprocess",
-)
-
-PREPROCESS_TIMEOUT = float(
-    os.getenv("PREPROCESS_TIMEOUT", "30")
-)
-
-PREPROCESSING_METHOD = os.getenv(
-    "PREPROCESSING_METHOD",
-    "denoise",
-)
-
-
-# =============================================================================
-# Language configuration
+# Runtime settings
 # =============================================================================
 
 LANGUAGES_FILE = os.getenv(
@@ -109,123 +76,192 @@ LANGUAGES_FILE = os.getenv(
     str(Path(__file__).parent.parent / "languages.json"),
 )
 
-LANGUAGE_MAP: Dict[str, Dict[str, Any]] = {}
+# Max. number of nafrec engines (language + mode combinations) kept running at
+# once. Every engine holds its own copy of all its models on every device.
+MAX_ENGINES = max(1, int(os.getenv("HTR_MAX_ENGINES", "2")))
 
-# --- Reverse lookup map: repo_id -> language key ---
-_REPO_TO_LANG: Dict[str, str] = {}
+# Where images are written for nafrec (it reads its input images from disk).
+TMP_DIR = os.getenv("HTR_TMP_DIR") or None
+
+
+def _json_env(name: str) -> Dict[str, Any]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{name} is not valid JSON: {e}") from e
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    return value
+
+
+def global_nafrec_options() -> Dict[str, Any]:
+    """
+    nafrec options shared by all engines, from the environment.
+
+    ARCHXAI_DEVICE        cpu | cuda | cuda:N   (default: cuda if available, else cpu)
+    NAFREC_GPU_IDS        e.g. "0,1"            (default: all visible GPUs)
+    NAFREC_CPU_PROCESSES                        (default: nafrec's automatic value)
+    NAFREC_OPTIONS        JSON object with any other nafrec option,
+                          e.g. {"fp16_rec": true, "tile_size": 768}
+    """
+    options: Dict[str, Any] = {}
+
+    device = os.getenv("ARCHXAI_DEVICE", "").strip().lower()
+    if device:
+        if device in ("rocm", "hip"):
+            # ROCm builds of PyTorch expose the CUDA API
+            device = "cuda"
+        if device in ("directml", "dml", "mps"):
+            logger.warning("ARCHXAI_DEVICE=%s is not supported by nafrec; using cpu", device)
+            device = "cpu"
+        if device.startswith("cuda:"):
+            options["gpu_ids"] = [int(device.split(":", 1)[1])]
+            device = "cuda"
+        if device not in ("cuda", "cpu"):
+            raise ValueError(f"Unsupported ARCHXAI_DEVICE={device!r} (use cpu, cuda or cuda:N)")
+        options["device"] = device
+
+    gpu_ids = os.getenv("NAFREC_GPU_IDS", "").strip()
+    if gpu_ids:
+        options["gpu_ids"] = [int(x) for x in gpu_ids.replace(" ", ",").split(",") if x]
+
+    cpu_processes = os.getenv("NAFREC_CPU_PROCESSES", "").strip()
+    if cpu_processes:
+        options["cpu_processes"] = int(cpu_processes)
+
+    options.update(_json_env("NAFREC_OPTIONS"))
+    return options
+
+
+# =============================================================================
+# Language configuration
+# =============================================================================
+
+LANGUAGE_MAP: Dict[str, Dict[str, Any]] = {}
+SHARED_MODELS: Dict[str, Any] = dict(DEFAULT_SHARED_MODELS)
+
+
+def _normalize_language(lang: str, config: Any) -> Optional[Dict[str, Any]]:
+    """Validate one languages.json entry and return its normalized form (None = skip)."""
+    if isinstance(config, str):
+        # Legacy simple format {"language": "repo"} -> latin TrOCR model
+        config = {"recognition_model": config}
+    if not isinstance(config, dict):
+        logger.error("languages.json: entry %r is not an object, skipped", lang)
+        return None
+
+    config = dict(config)
+
+    # Legacy format (pre-nafrec): {"repo": ..., "backend": ...}
+    if "repo" in config:
+        backend = config.pop("backend", "local-pytorch")
+        repo = config.pop("repo")
+        for legacy_key in ("endpoint", "timeout", "onnx"):
+            config.pop(legacy_key, None)
+        if backend == "remote-onnx":
+            logger.error(
+                "languages.json: %r uses the removed 'remote-onnx' backend. Recognition now runs "
+                "in nafrec; configure 'recognition_model' and/or 'cyrillic_recognition_model' "
+                "instead (see addinglanguages.md). Skipped.", lang)
+            return None
+        logger.warning(
+            "languages.json: %r uses the legacy 'repo'/'backend' format; treating %r as "
+            "'recognition_model'. Please update the entry (see addinglanguages.md).", lang, repo)
+        config.setdefault("recognition_model", repo)
+
+    recognizer = config.get("recognizer", "trocr")
+    if recognizer not in ("trocr", "ppocr"):
+        logger.error("languages.json: %r has unknown recognizer %r, skipped", lang, recognizer)
+        return None
+    config["recognizer"] = recognizer
+
+    latin_model = config.get("ppocr_model") if recognizer == "ppocr" else config.get("recognition_model")
+    if not (latin_model or config.get("cyrillic_recognition_model")):
+        logger.error(
+            "languages.json: %r has no recognition model (set 'recognition_model', "
+            "'ppocr_model' with \"recognizer\": \"ppocr\", or 'cyrillic_recognition_model'), skipped",
+            lang)
+        return None
+
+    db_language = config.get("db_language") or lang
+    if len(db_language) > DB_LANGUAGE_MAX_LENGTH:
+        logger.error(
+            "languages.json: %r is longer than %d characters, which db-core can't store in "
+            "Texts.user_chosen_language. Add a shorter \"db_language\" to the entry. Skipped.",
+            db_language, DB_LANGUAGE_MAX_LENGTH)
+        return None
+    config["db_language"] = db_language
+
+    options = config.get("nafrec_options") or {}
+    if not isinstance(options, dict):
+        logger.error("languages.json: %r 'nafrec_options' must be an object, skipped", lang)
+        return None
+    config["nafrec_options"] = options
+    config.setdefault("description", None)
+    return config
 
 
 def _load_languages() -> Dict[str, Dict[str, Any]]:
     """
-    Load language configurations from languages.json file.
-    
-    Supports two formats:
-    - Simple: {"estonian": "username/model-repo"}
-    - Extended: {"estonian": {"repo": "username/model-repo", "backend": "local-onnx"}}
-    
-    Returns:
-        Normalized dictionary with consistent structure for all entries.
+    (Re)load languages.json into LANGUAGE_MAP and SHARED_MODELS.
+    Returns the normalized language map {language_key: config}.
     """
-    global _REPO_TO_LANG
-
     try:
         with open(LANGUAGES_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        
-        # Normalize format: support both simple string and extended dict
-        normalized: Dict[str, Dict[str, Any]] = {}
-        for lang, config in data.items():
-            if isinstance(config, str):
-                normalized[lang.lower()] = {
-                    "repo": config,
-                    "backend": "local-pytorch",
-                    "description": None,
-                }
-            else:
-                normalized[lang.lower()] = {
-                    "repo": config.get("repo", ""),
-                    "backend": config.get("backend", "local-pytorch"),
-                    "description": config.get("description"),
-                    "endpoint": config.get("endpoint"),
-                    "timeout": config.get("timeout", 180),
-                    "onnx": config.get("onnx", False),
-                }
-                # Build reverse lookup: repo_id -> lang_key
-                repo = config.get("repo", "")
-                if repo:
-                    _REPO_TO_LANG[repo] = lang.lower()
-
-        logger.info(f"Loaded {len(normalized)} language configurations from {LANGUAGES_FILE}")
-        return normalized
-        
     except FileNotFoundError:
-        logger.warning(f"Languages file not found: {LANGUAGES_FILE}, using defaults")
-        return {}
+        logger.warning("Languages file not found: %s", LANGUAGES_FILE)
+        data = {}
     except json.JSONDecodeError as e:
-        logger.error(f"Invalid JSON in languages file: {e}")
-        return {}
+        logger.error("Invalid JSON in languages file %s: %s", LANGUAGES_FILE, e)
+        data = {}
+
+    shared = dict(DEFAULT_SHARED_MODELS)
+    shared.update(data.get("_shared") or {})
+
+    normalized: Dict[str, Dict[str, Any]] = {}
+    for lang, config in data.items():
+        if lang.startswith("_"):
+            continue
+        entry = _normalize_language(lang.lower(), config)
+        if entry is not None:
+            normalized[lang.lower()] = entry
+
+    # Update in place so that `from .config import LANGUAGE_MAP` stays valid
+    LANGUAGE_MAP.clear()
+    LANGUAGE_MAP.update(normalized)
+    SHARED_MODELS.clear()
+    SHARED_MODELS.update(shared)
+
+    logger.info("Loaded %d language configurations from %s", len(LANGUAGE_MAP), LANGUAGES_FILE)
+    return LANGUAGE_MAP
 
 
 def get_language_config(language: str) -> Dict[str, Any]:
-    """
-    Get configuration for a specific language.
-    
-    Args:
-        language: Language code (case-insensitive)
-        
-    Returns:
-        Dictionary with keys:
-        - repo: HuggingFace repository ID
-        - backend: 'local-pytorch', 'local-onnx', or 'remote-onnx'
-        - endpoint: Optional remote endpoint URL
-        - timeout: Optional timeout for remote calls
-        - onnx: Whether this is an ONNX model
-        
-    Raises:
-        ValueError: If language is not found in configuration
-    """
-    global LANGUAGE_MAP
-    
+    """Return the normalized configuration of a language (ValueError if unknown)."""
     if not LANGUAGE_MAP:
-        LANGUAGE_MAP = _load_languages()
-    
+        _load_languages()
     lang_lower = language.lower()
-    
     if lang_lower not in LANGUAGE_MAP:
-        available = ", ".join(sorted(LANGUAGE_MAP.keys())) or "none"
-        raise ValueError(
-            f"Language '{language}' not found. "
-            f"Available languages: {available}"
-        )
-    
+        available = ", ".join(sorted(LANGUAGE_MAP)) or "none"
+        raise ValueError(f"Language '{language}' not found. Available languages: {available}")
     return LANGUAGE_MAP[lang_lower]
 
 
+def primary_model(config: Dict[str, Any]) -> Optional[str]:
+    """The main recognition model of a language (for listings)."""
+    if config.get("recognizer") == "ppocr" and config.get("ppocr_model"):
+        return config["ppocr_model"]
+    return config.get("recognition_model") or config.get("cyrillic_recognition_model")
+
+
 def get_repo_for_language(language: str) -> str:
-    """Get the repo ID for a given language key."""
-    config = get_language_config(language)
-    return config.get("repo", "")
-
-
-def is_onnx_model(language: str) -> bool:
-    """Check if a language uses an ONNX backend."""
-    config = get_language_config(language)
-    backend = config.get("backend", "")
-    return backend == "local-onnx" or backend == "remote-onnx"
-
-
-# =============================================================================
-# General configuration
-# =============================================================================
-
-DEBUG_MODE = (
-    os.getenv(
-        "DEBUG_LOGS",
-        "false",
-    ).lower()
-    == "true"
-)
+    """Kept for backwards compatibility: the main recognition model of a language."""
+    return primary_model(get_language_config(language)) or ""
 
 
 # Initialize language map on module load
-LANGUAGE_MAP = _load_languages()
+_load_languages()

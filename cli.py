@@ -5,6 +5,7 @@ Command-line interface for batch processing handwritten text recognition.
 """
 import argparse
 import asyncio
+import os
 from pathlib import Path
 
 from htr_core.config import LANGUAGE_MAP
@@ -13,7 +14,10 @@ from htr_core.service import HTRService
 
 async def run(args):
     """Run HTR processing for all input files."""
-    service = HTRService(language=args.lang, device=args.device, mode=args.mode)
+    if args.device:
+        # nafrec engines read the device from the environment (see htr_core.config)
+        os.environ["ARCHXAI_DEVICE"] = args.device
+    service = HTRService()
     await service.start()
 
     try:
@@ -29,15 +33,18 @@ async def run(args):
         for file_path in files:
             result = await service.process_image(
                 image_input=file_path,
+                language=args.lang,
+                mode=args.mode,
                 doc_type=args.doc_type,
                 alternative=args.alternative,
                 merge_lines=not args.no_merge,
                 rerun=args.rerun,
                 original_filename=file_path.name,
             )
+            confidence = result.get('confidence')
             print(f"{file_path}: {result.get('status', 'unknown')} | "
                   f"lines={len(result.get('lines', []))} | "
-                  f"confidence={result.get('confidence', 0):.3f} | "
+                  f"confidence={'n/a' if confidence is None else f'{confidence:.3f}'} | "
                   f"text_id={result.get('text_id')}")
     finally:
         await service.stop()
@@ -65,7 +72,7 @@ def main():
     )
     parser.add_argument(
         '--device',
-        help="Device for inference (cuda/cpu). Auto-detected if not specified."
+        help="Device for inference: cpu, cuda or cuda:N. Default: ARCHXAI_DEVICE, else cuda if available."
     )
     parser.add_argument(
         '--doc-type',
@@ -85,10 +92,11 @@ def main():
     parser.add_argument(
         '--no-merge',
         action='store_true',
-        help="Do not merge overlapping line detections"
+        help="Deprecated, ignored (nafrec always merges overlapping line detections)"
     )
     asyncio.run(run(parser.parse_args()))
 
 
+# The guard is required: nafrec starts its workers with the "spawn" method.
 if __name__ == '__main__':
     main()

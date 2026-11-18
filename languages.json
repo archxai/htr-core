@@ -1,34 +1,31 @@
 {
+  "_shared": {
+    "detection_model": "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl",
+    "detection_model_file": "checkpoint_best_total.pth",
+    "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier"
+  },
   "general": {
-    "repo": "microsoft/trocr-large-handwritten",
     "description": "Microsoft TrOCR large handwritten base model",
-    "backend": "local-pytorch"
+    "recognition_model": "microsoft/trocr-large-handwritten"
   },
   "estonian": {
-    "repo": "Kansallisarkisto/estonian-large-handwritten",
     "description": "Estonian 19th-century manuscripts",
-    "backend": "local-pytorch"
+    "recognition_model": "Kansallisarkisto/estonian-large-handwritten"
   },
   "finnish": {
-    "repo": "Kansallisarkisto/multicentury-htr-model-onnx",
-    "description": "Finnish multi-century HTR (ONNX optimized)",
-    "backend": "local-onnx"
+    "description": "Finnish multi-century HTR",
+    "recognition_model": "Kansallisarkisto/multicentury-htr-model"
   },
   "swedish": {
-    "repo": "Kansallisarkisto/multicentury-htr-model-onnx",
-    "description": "Swedish multi-century HTR (ONNX optimized)",
-    "backend": "local-onnx"
+    "description": "Swedish multi-century HTR",
+    "recognition_model": "Kansallisarkisto/multicentury-htr-model"
   },
   "latvian": {
-    "repo": "Kansallisarkisto/latvian-large-handwritten",
     "description": "Latvian historical texts",
-    "backend": "local-pytorch"
+    "recognition_model": "Kansallisarkisto/latvian-large-handwritten"
   },
   "russian": {
-    "repo": "Kansallisarkisto/cyrillic-large-handwritten-onnx",
     "description": "Historical Russian Cyrillic handwriting",
-    "backend": "remote-onnx",
-    "endpoint": "http://cyrillic-recognition-api:8091",
-    "timeout": 180
+    "cyrillic_recognition_model": "Kansallisarkisto/cyrillic-large-handwritten"
   }
 }
