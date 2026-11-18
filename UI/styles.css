@@ -91,6 +91,20 @@ label,
     background: transparent !important;
 }
 
+/* Dropdowns (elem_classes=["dark-dropdown"]): the option list takes its
+   background from the theme's --background-fill-* variables, which are light in
+   the Ocean theme, while the text uses the dark design's light --body-text-color.
+   Set those variables to the dark design's colors for the dropdown and its list. */
+.dark-dropdown {
+    --background-fill-primary: var(--bg-secondary);
+    --background-fill-secondary: var(--border-default);
+    --body-text-color: var(--text-primary);
+}
+
+.dark-dropdown .options {
+    border: 1px solid var(--border-input) !important;
+}
+
 /* Text areas*/
 textarea {
     background: var(--bg-input) !important;

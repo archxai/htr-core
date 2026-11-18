@@ -601,6 +601,7 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                         choices=language_choices(available_profiles),
                         value=default_language,
                         label="Language and model",
+                        elem_classes=["dark-dropdown"],
                     )
 
                     language_info = gr.Markdown(language_details(default_language))
