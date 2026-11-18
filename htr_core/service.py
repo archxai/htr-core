@@ -24,7 +24,8 @@ from typing import Any, Dict, Optional, Tuple, Union
 import httpx
 from PIL import Image
 
-from .config import INFERENCE_MODES, TMP_DIR, engine_mode, get_language_config
+from .config import (CYRILLIC_OPTIONAL, INFERENCE_MODES, TMP_DIR, cyrillic_support,
+                     engine_mode, get_language_config)
 from .database import AsyncArchXAIDatabaseHandler
 from .engine import EngineRegistry, build_page_result
 from .exceptions import HTRCoreError
@@ -132,16 +133,18 @@ class HTRService:
     # Inference
     # ------------------------------------------------------------------
 
-    async def _run_nafrec(self, image: Image.Image, language: str, mode: str) -> PageResult:
+    async def _run_nafrec(self, image: Image.Image, language: str, mode: str,
+                          cyrillic: bool = False) -> PageResult:
         """Run nafrec on an image. nafrec reads images from disk, so a temporary PNG is written."""
         fd, path = tempfile.mkstemp(suffix=".png", prefix="htr_", dir=TMP_DIR)
         os.close(fd)
         try:
             await asyncio.to_thread(image.save, path, format="PNG", compress_level=1)
             # Paddle profiles share one engine for all modes (see config.engine_mode)
-            async with self.registry.use(language, engine_mode(language, mode)) as engine:
+            async with self.registry.use(language, engine_mode(language, mode), cyrillic) as engine:
                 result = await asyncio.to_thread(engine.process, path)
-                return build_page_result(result, language=language, mode=mode, engine=engine)
+                return build_page_result(result, language=language, mode=mode, engine=engine,
+                                         cyrillic=cyrillic)
         finally:
             try:
                 os.unlink(path)
@@ -158,18 +161,25 @@ class HTRService:
         merge_lines: bool = True,
         rerun: bool = False,
         original_filename: Optional[str] = None,
+        cyrillic: bool = False,
     ) -> Dict[str, Any]:
         """
         Process a single image through the HTR pipeline.
 
         merge_lines is accepted for API compatibility only: nafrec always merges
         overlapping line detections (line_iou / line_overlap_threshold options).
+
+        cyrillic: also detect Cyrillic lines (script classification + the shared
+        cyrillic model). Only for latin profiles (cyrillic_support "optional").
         """
         start_time = time.time()
         language = language.lower()
         lang_config = get_language_config(language)
         if mode not in INFERENCE_MODES:
             raise ValueError(f"Invalid mode {mode!r}, expected one of {INFERENCE_MODES}")
+        if cyrillic and cyrillic_support(lang_config) != CYRILLIC_OPTIONAL:
+            raise ValueError(f"Cyrillic detection can't be added to '{language}' "
+                             f"(Cyrillic support: {cyrillic_support(lang_config)})")
         doc_id: Optional[int] = None
 
         try:
@@ -234,7 +244,7 @@ class HTRService:
             )
 
             # nafrec: detection -> (script classification) -> recognition
-            page = await self._run_nafrec(inference_img, language, mode)
+            page = await self._run_nafrec(inference_img, language, mode, cyrillic)
             full_text = page.text
 
             # Language: fastText langdetect service (with confidences); nafrec's
@@ -294,6 +304,7 @@ class HTRService:
                 "model_details": page.model_details,
                 "language": language,
                 "inference_mode": mode,
+                "cyrillic_detection": cyrillic,
                 "preprocessing_enabled": preprocess_method != "none",
                 "preprocessing_method": preprocess_method,
                 "detected_languages": lang_detections,

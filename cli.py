@@ -35,6 +35,7 @@ async def run(args):
                 image_input=file_path,
                 language=args.lang,
                 mode=args.mode,
+                cyrillic=args.cyrillic,
                 doc_type=args.doc_type,
                 alternative=args.alternative,
                 merge_lines=not args.no_merge,
@@ -88,6 +89,11 @@ def main():
         '--alternative',
         action='store_true',
         help="Store as alternative transcription (reuse existing picture)"
+    )
+    parser.add_argument(
+        '--cyrillic',
+        action='store_true',
+        help="Also detect Cyrillic lines (script classification + Cyrillic model); latin languages only"
     )
     parser.add_argument(
         '--no-merge',

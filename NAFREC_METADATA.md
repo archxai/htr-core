@@ -13,6 +13,8 @@ What htr-core stores in each db-core column since inference moved to nafrec, and
 | `Texts.model_details` | nafrec version; region/line detection, script classification and recognition model names, `ModelType`s and step descriptions; detection settings; `page.stats` (PC, PC25, PC50, PC75, N_LONG_ROWTEXT); `page.language`; per line `line_conf`, `script`, `script_conf`; per region `conf` |
 | `Texts.detected_language_code` | langdetect service; fallback `page.language` |
 | `Texts.inference_mode` | Request mode (→ nafrec `confidence_threshold`) |
+| `Texts.user_chosen_language` | The profile's language (`db_language`, e.g. `finnish` for `finnish_ppocr`) |
+| `Texts.model_details.secondary_cyrillic` | Whether the request asked for Cyrillic detection (`cyrillic=true`) |
 | `Text_Segments.segment_number`, `polygon_coords`, `bbox_*`, `line_count` | `page.regions[]` in reading order (bbox from the polygon) |
 | `Text_Segments.confidence_score` | `regions[].conf` (region **detection** confidence; was the mean line recognition confidence before). NULL for nafrec's full-page fallback region |
 | `Text_Lines.line_number`, `line_text`, `polygon_coords`, `bbox_*`, `line_segment_id` | `regions[].lines[]` |

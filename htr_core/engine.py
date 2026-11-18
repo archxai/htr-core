@@ -22,9 +22,9 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .config import (MODE_CONFIDENCE_THRESHOLDS, MAX_ENGINES, SHARED_MODELS,
-                     detection_setting, detector_for, get_language_config,
-                     global_nafrec_options)
+from .config import (CYRILLIC_OPTIONAL, MODE_CONFIDENCE_THRESHOLDS, MAX_ENGINES,
+                     SHARED_MODELS, cyrillic_support, detection_setting, detector_for,
+                     get_language_config, global_nafrec_options)
 from .model_resolver import find_optional_file, resolve_dir, resolve_file
 from .models import LineResult, PageResult, RegionResult
 
@@ -52,10 +52,13 @@ RFDETR_ONLY_SETTINGS = ("confidence_threshold", "tile_size", "tile_overlap", "ti
 # Options
 # =============================================================================
 
-def build_nafrec_options(language: str, mode: str) -> Dict[str, Any]:
+def build_nafrec_options(language: str, mode: str, cyrillic: bool = False) -> Dict[str, Any]:
     """
     NAFRec options for a language profile and inference mode. Model names are
     resolved to local paths (downloading them if needed), so call this in a thread.
+
+    cyrillic=True adds the shared cyrillic model and script classification to a
+    latin profile (profiles whose cyrillic_support() is "optional").
 
     Precedence (later wins): models from languages.json < environment
     (ARCHXAI_DEVICE, NAFREC_*) < the language's "nafrec_options" < inference mode.
@@ -64,6 +67,9 @@ def build_nafrec_options(language: str, mode: str) -> Dict[str, Any]:
         raise ValueError(f"Unknown inference mode {mode!r}")
     lang = get_language_config(language)
     lang_options = dict(lang.get("nafrec_options") or {})
+    if cyrillic and cyrillic_support(lang) != CYRILLIC_OPTIONAL:
+        raise ValueError(f"Cyrillic detection can't be added to '{language}' "
+                         f"(Cyrillic support: {cyrillic_support(lang)})")
 
     options: Dict[str, Any] = {
         # nafrec never writes files in library mode; these only end up in xml_input
@@ -104,9 +110,16 @@ def build_nafrec_options(language: str, mode: str) -> Dict[str, Any]:
 
     if lang.get("cyrillic_recognition_model"):
         spec = lang["cyrillic_recognition_model"]
+        processor = lang.get("cyrillic_processor")
+    elif cyrillic:
+        spec = SHARED_MODELS["cyrillic_recognition_model"]
+        processor = SHARED_MODELS.get("cyrillic_processor")
+    else:
+        spec = None
+    if spec:
         options.update(
             cyrillic_recognition_model_path=resolve_dir(spec),
-            cyrillic_processor_path=resolve_dir(lang.get("cyrillic_processor") or spec),
+            cyrillic_processor_path=resolve_dir(processor or spec),
             cyrillic_text_rec_model_name=spec,
         )
         if has_latin:
@@ -164,12 +177,13 @@ def _paddle_options(lang: Dict[str, Any], lang_options: Dict[str, Any]) -> Dict[
 # =============================================================================
 
 class NafrecEngine:
-    """One running nafrec.NAFRec for a (language, mode) pair."""
+    """One running nafrec.NAFRec for a (language, mode, cyrillic) combination."""
 
-    def __init__(self, language: str, mode: str):
+    def __init__(self, language: str, mode: str, cyrillic: bool = False):
         self.language = language
         self.mode = mode
-        self.key = (language, mode)
+        self.cyrillic = cyrillic
+        self.key = (language, mode, cyrillic)
         self.options: Dict[str, Any] = {}
         self.args: Dict[str, Any] = {}
         self.devices: List[str] = []
@@ -179,7 +193,7 @@ class NafrecEngine:
 
     def start(self) -> None:
         """Resolve models and start the nafrec workers (blocking)."""
-        self.options = build_nafrec_options(self.language, self.mode)
+        self.options = build_nafrec_options(self.language, self.mode, self.cyrillic)
         from nafrec import NAFRec  # heavy import, only where inference runs
         try:
             from importlib.metadata import version
@@ -223,15 +237,16 @@ class EngineRegistry:
     """Starts engines on demand and keeps at most `max_engines` of them running."""
 
     def __init__(self, max_engines: int = MAX_ENGINES,
-                 factory: Callable[[str, str], Any] = NafrecEngine):
+                 factory: Callable[[str, str, bool], Any] = NafrecEngine):
         self.max_engines = max_engines
         self._factory = factory
-        self._entries: Dict[Tuple[str, str], _Entry] = {}
+        self._entries: Dict[Tuple[str, str, bool], _Entry] = {}
         self._lock = asyncio.Lock()
 
     @property
     def running(self) -> List[str]:
-        return [f"{lang}:{mode}" for lang, mode in self._entries]
+        return [f"{lang}:{mode}" + ("+cyrillic" if cyr else "")
+                for lang, mode, cyr in self._entries]
 
     def _pick_evictions(self) -> List[_Entry]:
         idle = sorted((e for e in self._entries.values()
@@ -257,16 +272,16 @@ class EngineRegistry:
         await asyncio.to_thread(entry.engine.close)
 
     @asynccontextmanager
-    async def use(self, language: str, mode: str):
+    async def use(self, language: str, mode: str, cyrillic: bool = False):
         """`async with registry.use(lang, mode) as engine:` (starts the engine if needed)."""
-        key = (language, mode)
+        key = (language, mode, bool(cyrillic))
         async with self._lock:
             entry = self._entries.get(key)
             if entry is None:
                 to_close = self._pick_evictions()
                 for old in to_close:
                     del self._entries[old.engine.key]
-                entry = _Entry(self._factory(language, mode))
+                entry = _Entry(self._factory(language, mode, bool(cyrillic)))
                 entry.task = asyncio.create_task(self._start(entry.engine, [e.engine for e in to_close]))
                 self._entries[key] = entry
             entry.active += 1
@@ -377,7 +392,8 @@ def _step_info(steps_attr: str, model_type: Any) -> Dict[str, Any]:
 
 
 def build_page_result(result: Optional[Tuple[Dict[str, Any], Any]], *,
-                      language: str, mode: str, engine: Any = None) -> PageResult:
+                      language: str, mode: str, engine: Any = None,
+                      cyrillic: bool = False) -> PageResult:
     """
     Convert nafrec's (page, xml_input) into a PageResult. `result` None means
     that nafrec found nothing to transcribe. Lines without text are left out
@@ -389,6 +405,7 @@ def build_page_result(result: Optional[Tuple[Dict[str, Any], Any]], *,
         "nafrec_version": getattr(engine, "nafrec_version", None),
         "language_profile": language,
         "inference_mode": mode,
+        "secondary_cyrillic": cyrillic,  # cyrillic detection requested for a latin profile
         "devices": list(getattr(engine, "devices", []) or []),
         "settings": {k: _native(args[k]) for k in RECORDED_SETTINGS
                      if k in args and _applies(k, args.get("detector"))},

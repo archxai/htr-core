@@ -25,6 +25,7 @@ DEFAULT_SHARED = {
     "paddle_layout_labels_file": None,
     "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier",
     "script_classification_model_file": None,
+    "cyrillic_recognition_model": "Kansallisarkisto/cyrillic-large-handwritten",
 }
 
 
@@ -91,7 +92,14 @@ def collect_models(data):
             wanted.add((shared["detection_model"], shared.get("detection_model_file")))
 
         has_latin = config.get("recognition_model") or config.get("ppocr_model")
-        if has_latin and config.get("cyrillic_recognition_model"):
+        # A latin profile + its own cyrillic model, or + the shared cyrillic model
+        # when requests can turn cyrillic detection on (secondary_cyrillic, default on)
+        optional_cyrillic = (has_latin and not config.get("cyrillic_recognition_model")
+                             and config.get("secondary_cyrillic", True)
+                             and shared.get("cyrillic_recognition_model"))
+        if optional_cyrillic:
+            wanted.add((shared["cyrillic_recognition_model"], None))
+        if has_latin and (config.get("cyrillic_recognition_model") or optional_cyrillic):
             wanted.add((shared["script_classification_model"],
                         shared.get("script_classification_model_file")))
     return wanted

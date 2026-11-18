@@ -12,11 +12,21 @@ Languages are profiles in `languages.json`. Each profile tells [nafrec](https://
     "detection_model_file": "checkpoint_best_total.pth",
     "paddle_det_model": "PaddlePaddle/PP-OCRv6_medium_det_onnx",
     "paddle_layout_model": "PaddlePaddle/PP-DocLayout_plus-L_onnx",
-    "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier"
+    "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier",
+    "cyrillic_recognition_model": "Kansallisarkisto/cyrillic-large-handwritten"
   },
   "finnish": {
-    "description": "Finnish multi-century HTR",
+    "name": "Finnish (TrOCR)",
+    "description": "Finnish multi-century handwriting. TrOCR model, RF-DETR detection.",
     "recognition_model": "Kansallisarkisto/multicentury-htr-model"
+  },
+  "finnish_ppocr": {
+    "name": "Finnish (PP-OCRv6)",
+    "description": "Finnish handwritten and typewritten text. PP-OCRv6 model, Paddle detection.",
+    "db_language": "finnish",
+    "recognizer": "ppocr",
+    "ppocr_model": "Kansallisarkisto/multicentury-ppocrv6-medium",
+    "detector": "paddle"
   }
 }
 ```
@@ -29,7 +39,8 @@ Every model value is either a **Hugging Face repo id** (optionally pinned as `re
 
 | Field | Description |
 |-------|-------------|
-| `description` | Shown in `/languages` |
+| `name` | Display name in the UI and `/languages` (default: the key, capitalized) |
+| `description` | Shown with the name in the UI's model selector and in `/languages` |
 | `recognition_model` | Latin-script TrOCR model (VisionEncoderDecoder) |
 | `processor` | TrOCR processor, if not in the same repo as the model |
 | `recognizer` | `trocr` (default) or `ppocr` |
@@ -39,12 +50,14 @@ Every model value is either a **Hugging Face repo id** (optionally pinned as `re
 | `detector` | `rfdetr` or `paddle`, overrides `_shared.detector` |
 | `paddle_det_model`, `paddle_layout_model`, ... | Paddle models for this profile, overriding `_shared` (see [Detectors](#detectors)) |
 | `nafrec_options` | Any other nafrec option for this profile, names as in nafrec's [ARGS.md](https://github.com/Kansallisarkisto-AI/nafrec/blob/main/ARGS.md) without the dashes, e.g. `{"tile_size": 768, "detector": "paddle", ...}` |
-| `db_language` | Value stored in `Texts.user_chosen_language` (max. 10 characters, db-core limit). Defaults to the profile key; required if the key is longer |
+| `db_language` | The language stored in `Texts.user_chosen_language` (max. 10 characters, db-core limit), e.g. `finnish` for a `finnish_ppocr` profile. Defaults to the profile key; required if the key is longer |
+| `secondary_cyrillic` | `true` (default) / `false`: whether requests may add Cyrillic detection to this latin profile (`cyrillic=true`) |
 
 Model combinations (validated by nafrec at startup):
 
 - **Latin only** (`recognition_model` or `ppocr_model`) or **cyrillic only** (`cyrillic_recognition_model`): every line goes to that model.
 - **Latin and cyrillic**: every line is classified with the shared script classification model and sent to the matching recognizer. The script of each line is stored in `Texts.model_details`.
+- **Latin, Cyrillic on request** (default for latin profiles): a request with `cyrillic=true` adds `_shared.cyrillic_recognition_model` (default `Kansallisarkisto/cyrillic-large-handwritten`) and script classification. This avoids a separate profile for every latin + Cyrillic combination. Set `"secondary_cyrillic": false` to disallow it for a profile.
 
 The inference mode of a request (`Fast` / `Balanced` / `Accurate`) sets nafrec's RF-DETR `confidence_threshold` (0.18 / 0.15 / 0.12) and overrides `nafrec_options`.
 

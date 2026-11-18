@@ -19,7 +19,8 @@ from pydantic import BaseModel, ConfigDict
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from htr_core.config import INFERENCE_MODES, LANGUAGE_MAP, _load_languages, primary_model
+from htr_core.config import (CYRILLIC_OPTIONAL, INFERENCE_MODES, LANGUAGE_MAP, SHARED_MODELS,
+                             _load_languages, cyrillic_support, detector_for, primary_model)
 from htr_core.service import HTRService
 
 # =============================================================================
@@ -92,6 +93,7 @@ class HTRProcessResponse(BaseModel):
     model_details: Optional[Dict[str, Any]] = None
     language: Optional[str] = None
     inference_mode: Optional[str] = None
+    cyrillic_detection: bool = False
     preprocessing_enabled: bool = False
     preprocessing_method: Optional[str] = None
     detected_languages: Optional[Dict[str, float]] = None
@@ -115,10 +117,15 @@ class HealthResponse(BaseModel):
 
 class LanguageInfo(BaseModel):
     model_config = ConfigDict(frozen=True)
-    code: str
-    name: str
-    repo_id: Optional[str] = None
+    code: str                           # value for /process?lang=
+    name: str                           # display name
+    language: str                       # stored in Texts.user_chosen_language
+    repo_id: Optional[str] = None       # main recognition model
     description: Optional[str] = None
+    recognizer: str = "trocr"           # trocr | ppocr
+    detector: str = "rfdetr"            # rfdetr | paddle
+    cyrillic: str = "none"              # none | optional (cyrillic=true allowed) | always
+    cyrillic_model: Optional[str] = None
     models: Dict[str, str] = {}
 
 
@@ -253,9 +260,16 @@ async def list_languages():
     for lang_code, config in LANGUAGE_MAP.items():
         languages.append(LanguageInfo(
             code=lang_code,
-            name=lang_code.capitalize(),
+            name=config.get("name") or lang_code.capitalize(),
+            language=config.get("db_language") or lang_code,
             repo_id=primary_model(config),
             description=config.get("description"),
+            recognizer=config.get("recognizer", "trocr"),
+            detector=detector_for(config),
+            cyrillic=cyrillic_support(config),
+            cyrillic_model=(config.get("cyrillic_recognition_model")
+                            or (SHARED_MODELS.get("cyrillic_recognition_model")
+                                if cyrillic_support(config) == CYRILLIC_OPTIONAL else None)),
             models={k: config[k] for k in model_fields if config.get(k)},
         ))
     
@@ -271,6 +285,8 @@ async def process_image(
     rerun: bool = Query(False, description="Force re-process"),
     alternative: bool = Query(False, description="Allow storing new results"),
     merge_lines: bool = Query(True, description="Deprecated, ignored: nafrec always merges overlapping line detections"),
+    cyrillic: bool = Query(False, description="Also detect Cyrillic lines: script classification routes "
+                           "them to the Cyrillic model. For languages whose 'cyrillic' is 'optional' in /languages"),
 ):
     start_time = time.time()
     
@@ -279,6 +295,13 @@ async def process_image(
         lang_code = lang.lower()
         if lang_code not in LANGUAGE_MAP:
             raise HTTPException(status_code=400, detail=f"Invalid language: {lang}. Available: {list(LANGUAGE_MAP.keys())}")
+        support = cyrillic_support(LANGUAGE_MAP[lang_code])
+        if cyrillic and support != CYRILLIC_OPTIONAL:
+            raise HTTPException(
+                status_code=400,
+                detail=(f"cyrillic=true is not available for '{lang_code}': "
+                        + ("it always detects Cyrillic" if support == "always"
+                           else "it has no latin model to combine with")))
         
         # Validate file type
         if not file.content_type or not file.content_type.startswith('image/'):
@@ -306,6 +329,7 @@ async def process_image(
             image_input=image_bytes,
             language=lang_code,
             mode=mode,
+            cyrillic=cyrillic,
             doc_type=doc_type,
             alternative=alternative,
             merge_lines=merge_lines,
@@ -347,6 +371,7 @@ async def process_image(
             model_details=result.get("model_details"),
             language=result.get("language"),
             inference_mode=result.get("inference_mode"),
+            cyrillic_detection=bool(result.get("cyrillic_detection")),
             preprocessing_enabled=result.get("preprocessing_enabled", False),
             preprocessing_method=result.get("preprocessing_method"),
             detected_languages=result.get("detected_languages"),

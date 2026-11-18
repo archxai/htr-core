@@ -79,7 +79,14 @@ DEFAULT_SHARED_MODELS: Dict[str, Any] = {
     "paddle_layout_labels_file": None,
     "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier",
     "script_classification_model_file": None,  # None = the only .pt/.pth file in the repo
+    # Cyrillic TrOCR model added to a latin profile when a request asks for
+    # Cyrillic detection (cyrillic=true); lines are then routed by script.
+    "cyrillic_recognition_model": "Kansallisarkisto/cyrillic-large-handwritten",
+    "cyrillic_processor": None,  # None = same repo as the model
 }
+
+# Values of a profile's Cyrillic support (see cyrillic_support())
+CYRILLIC_NONE, CYRILLIC_OPTIONAL, CYRILLIC_ALWAYS = "none", "optional", "always"
 
 DETECTORS = ("rfdetr", "paddle")
 
@@ -219,6 +226,16 @@ def _normalize_language(lang: str, config: Any) -> Optional[Dict[str, Any]]:
             lang)
         return None
 
+    # Cyrillic as a per-request option ("secondary_cyrillic"): allowed by
+    # default for profiles with only a latin model.
+    has_own_cyrillic = bool(config.get("cyrillic_recognition_model"))
+    if config.get("secondary_cyrillic") and has_own_cyrillic:
+        logger.warning("languages.json: %r already has a cyrillic_recognition_model; "
+                       "'secondary_cyrillic' is ignored", lang)
+    config["secondary_cyrillic"] = bool(
+        config.get("secondary_cyrillic", True) and latin_model and not has_own_cyrillic)
+    config.setdefault("name", lang.replace("_", " ").capitalize())
+
     db_language = config.get("db_language") or lang
     if len(db_language) > DB_LANGUAGE_MAX_LENGTH:
         logger.error(
@@ -315,6 +332,21 @@ def engine_mode(language: str, mode: str) -> str:
     if detector_for(get_language_config(language)) == "paddle":
         return "Balanced"
     return mode
+
+
+def cyrillic_support(config: Dict[str, Any]) -> str:
+    """
+    "always":   the profile has its own cyrillic model (cyrillic only, or a fixed
+                latin + cyrillic combination with script classification)
+    "optional": latin profile; a request can add the shared cyrillic model and
+                script classification (cyrillic=true)
+    "none":     neither
+    """
+    if config.get("cyrillic_recognition_model"):
+        return CYRILLIC_ALWAYS
+    if config.get("secondary_cyrillic") and SHARED_MODELS.get("cyrillic_recognition_model"):
+        return CYRILLIC_OPTIONAL
+    return CYRILLIC_NONE
 
 
 def primary_model(config: Dict[str, Any]) -> Optional[str]:
