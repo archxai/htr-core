@@ -3,6 +3,7 @@
 Async PostgreSQL handler for ArchXAI HTR data persistence.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -352,13 +353,14 @@ class AsyncArchXAIDatabaseHandler:
                     text_id = await conn.fetchval(
                         '''
                         INSERT INTO "Texts"
-                        ("document_id", "picture_id", "original_raw_text",
+                        ("document_id", "picture_id", "original_raw_text", "raw_text_sha256",
                          "confidence_score", "user_chosen_language", "detected_language_code",
                          "model_version", "model_details", "inference_mode", "text_origin")
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::inference_mode, $10::text_origin)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::inference_mode, $11::text_origin)
                         RETURNING "text_id"
                         ''',
                         doc_id, pic_id, full_text,
+                        hashlib.sha256(full_text.encode("utf-8")).hexdigest(),
                         result.confidence,
                         (user_chosen_language or "")[:10] or None,
                         (detected_language_code or "")[:10] or None,
@@ -415,7 +417,8 @@ class AsyncArchXAIDatabaseHandler:
             logger.error(f"Failed to save HTR results: {e}")
             raise HTRDatabaseError(f"Failed to save HTR results: {e}") from e
 
-    async def save_detected_languages(self, text_id: int, detections: Dict[str, float]) -> None:
+    async def save_detected_languages(self, text_id: int, detections: Dict[str, float],
+                                      detection_method: str = "fasttext") -> None:
         if not self.pool or not detections:
             return
         try:
@@ -433,8 +436,8 @@ class AsyncArchXAIDatabaseHandler:
                     
                     for rank, (lang_code, confidence) in enumerate(sorted_detections):
                         await conn.execute(
-                            'INSERT INTO "Text_Language_Detections" ("text_id", "lang_code", "confidence", "rank") VALUES ($1, $2, $3, $4)',
-                            text_id, lang_code, max(0.0, min(1.0, float(confidence))), rank
+                            'INSERT INTO "Text_Language_Detections" ("text_id", "lang_code", "confidence", "rank", "detection_method") VALUES ($1, $2, $3, $4, $5)',
+                            text_id, lang_code, max(0.0, min(1.0, float(confidence))), rank, detection_method
                         )
                     logger.debug(f"Saved {len(detections)} language detections for text {text_id}")
         except Exception as e:

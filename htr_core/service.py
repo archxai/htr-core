@@ -251,7 +251,7 @@ class HTRService:
                 inference_mode=mode,
             )
             if lang_detections:
-                await self.db.save_detected_languages(text_id, lang_detections)
+                await self.db.save_detected_languages(text_id, lang_detections, "fasttext")
 
             boxed_img = await asyncio.to_thread(
                 generate_visualization, inference_img, page.lines, page.regions)
