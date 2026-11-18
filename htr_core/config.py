@@ -107,7 +107,7 @@ LANGUAGES_FILE = os.getenv(
 
 # Max. number of nafrec engines (language + mode combinations) kept running at
 # once. Every engine holds its own copy of all its models on every device.
-MAX_ENGINES = max(1, int(os.getenv("HTR_MAX_ENGINES", "2")))
+MAX_ENGINES = max(1, int(os.getenv("HTR_MAX_ENGINES", "1")))
 
 # Where images are written for nafrec (it reads its input images from disk).
 TMP_DIR = os.getenv("HTR_TMP_DIR") or None
