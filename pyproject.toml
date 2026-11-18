@@ -1,22 +1,27 @@
 [project]
 name = "htr-core"
-version = "0.4.0"
-description = "High-performance Core engine for Handwritten Text Recognition using RF-DETR and TrOCR, with integrated API and Database support"
+version = "0.5.0"
+description = "ArchXAI Handwritten Text Recognition service (API, CLI, database and storage integration) built on the nafrec HTR pipeline"
 readme = "readme.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-  "torch>=2.0.0", "torchvision>=0.15.0", "transformers>=5.1.0",
-  "rfdetr>=0.1.0", "onnxruntime-gpu>=1.15.0",
-  "Pillow>=10.0.0", "opencv-python-headless>=4.10.0", "shapely>=2.0.0",
+  # Inference. nafrec also needs one of its onnxruntime extras, see below.
+  "nafrec>=0.4.0,<0.5",
+  "Pillow>=10.0.0",
   "asyncpg>=0.28.0", "minio>=7.0.0", "python-dotenv>=1.0.0",
   "fastapi", "python-multipart", "uvicorn", "httpx>=0.24.0",
-  "huggingface-hub>=0.16.0", "pydantic>=2.0.0"
+  "huggingface-hub>=1.0", "pydantic>=2.0.0",
 ]
 
 [tool.setuptools]
 packages = ["htr_core"]
 
 [project.optional-dependencies]
+# Choose one, matching nafrec's extras (see the nafrec README)
+cpu = ["nafrec[cpu]>=0.4.0,<0.5"]
+gpu = ["nafrec[gpu]>=0.4.0,<0.5"]
+gpu-cu12 = ["nafrec[gpu-cu12]>=0.4.0,<0.5"]
+gpu-optimum = ["nafrec[gpu-optimum]>=0.4.0,<0.5"]
 dev = ["pytest", "pytest-asyncio", "black", "isort", "mypy", "httpx"]
 ngrok = ["pyngrok>=7.0.0"]
 all = ["pyngrok>=7.0.0"]
