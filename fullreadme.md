@@ -19,7 +19,7 @@
 ## Features
 
 - **nafrec inference**: text region and line detection (RF-DETR, or Paddle), latin/cyrillic script classification, TrOCR or PP-OCRv6 recognition and reading order, all from [nafrec](https://github.com/Kansallisarkisto-AI/nafrec)
-- **Mixed-script pages**: a profile with both a latin and a cyrillic model routes every line to the right recognizer
+- **Mixed-script pages**: `cyrillic=true` classifies every line as latin or Cyrillic and sends it to the matching model
 - **Hybrid storage**: PostgreSQL (db-core) for results and metadata, S3-compatible storage (SeaweedFS/MinIO) for images
 - **Content-addressable storage**: SHA256 hashing prevents duplicate processing
 - **Versioned transcriptions**: multiple results for the same image (`alternative=true`)
@@ -59,10 +59,30 @@ HTR API (FastAPI: /process, /languages, /health)          CLI (cli.py)
 
 ## Supported Languages
 
-Configured in `languages.json` (see [addinglanguages.md](addinglanguages.md)):
+Configured in `languages.json` (see [addinglanguages.md](addinglanguages.md)). Each entry is a *profile*: a language with a recognition model and a detector. The UI lists each profile with its name and description.
 
-| Language | Recognition model |
-|----------|-------------------|
+| Profile | Recognition model | Detection |
+|---------|-------------------|-----------|
+| `finnish`, `swedish` | `Kansallisarkisto/multicentury-htr-model` (TrOCR) | RF-DETR |
+| `finnish_ppocr`, `swedish_ppocr` | `Kansallisarkisto/multicentury-ppocrv6-medium` (PP-OCRv6) | Paddle |
+| `estonian` | `Kansallisarkisto/estonian-large-handwritten` (TrOCR) | RF-DETR |
+| `estonian_ppocr` | `Kansallisarkisto/estonian-ppocrv6-medium` (PP-OCRv6) | Paddle |
+| `latvian` | `Kansallisarkisto/latvian-large-handwritten` (TrOCR) | RF-DETR |
+| `latvian_ppocr` | `Kansallisarkisto/latvian-ppocrv6-medium` (PP-OCRv6) | Paddle |
+| `russian` | `Kansallisarkisto/cyrillic-large-handwritten` (TrOCR, every line Cyrillic) | RF-DETR |
+| `general` | `microsoft/trocr-large-handwritten` (TrOCR) | RF-DETR |
+
+RF-DETR uses `Kansallisarkisto/rfdetr-textline-textregion-detection-2xl`; Paddle uses `PaddlePaddle/PP-OCRv6_medium_det_onnx` for the lines and `PaddlePaddle/PP-DocLayout_plus-L_onnx` for the regions.
+
+`Texts.user_chosen_language` stores the language (`finnish` for both `finnish` and `finnish_ppocr`); the model used is in `Texts.model_version`.
+
+### Cyrillic detection
+
+Instead of a profile for every latin + Cyrillic combination, Cyrillic is an option of each request: with `cyrillic=true` (the "Also detect Cyrillic lines" checkbox in the UI), the writing system of every line is classified with `Kansallisarkisto/cyrillic-latin-textline-classifier`, and Cyrillic lines are read with `Kansallisarkisto/cyrillic-large-handwritten` while the others go to the profile's own model. This works with all latin profiles (TrOCR and PP-OCRv6); `/languages` shows `"cyrillic": "optional"` for them. `russian` reads every line as Cyrillic (`"always"`).
+
+Classification adds a step and, with TrOCR, a second large recognition model on the GPU, so it's off by default. Each profile + mode + Cyrillic setting runs as its own engine.
+
+----------|-------------------|
 | **Finnish** | `Kansallisarkisto/multicentury-htr-model` (TrOCR) |
 | **Swedish** | `Kansallisarkisto/multicentury-htr-model` (TrOCR) |
 | **Estonian** | `Kansallisarkisto/estonian-large-handwritten` (TrOCR) |
@@ -150,6 +170,7 @@ curl -X POST 'http://localhost:8081/process?lang=finnish&mode=Balanced' -F 'file
 | `doc_type` | string | Historical_Manuscript | Document category for database |
 | `rerun` | bool | false | Delete previous results and process again |
 | `alternative` | bool | false | Store an additional result for the same image |
+| `cyrillic` | bool | false | Also detect Cyrillic lines (latin profiles; see [Cyrillic detection](#cyrillic-detection)) |
 | `merge_lines` | bool | true | Deprecated, ignored (nafrec always merges overlapping lines) |
 
 Response (abridged):
@@ -182,11 +203,11 @@ Response (abridged):
 }
 ```
 
-`confidence` is the mean text recognition confidence of the returned lines (`null` if no lines). `script` is set only for profiles with both a latin and a cyrillic model. `orientation` is always `null`: nafrec does not report line orientation.
+`confidence` is the mean text recognition confidence of the returned lines (`null` if no lines). `script` is set only when lines are classified (`cyrillic=true`, or a profile with both a latin and a Cyrillic model). `orientation` is always `null`: nafrec does not report line orientation.
 
 ### GET /languages
 
-Lists the profiles with their models. `repo_id` is the main recognition model.
+Lists the profiles: `code` (the `lang` value), `name`, `description`, `language` (stored in the database), `repo_id` (main recognition model), `recognizer`, `detector`, `cyrillic` (`none` / `optional` / `always`) and `cyrillic_model`.
 
 ### GET /health
 
@@ -207,7 +228,7 @@ With `"detector": "paddle"` the mode has no effect (Paddle uses its own threshol
 ## CLI Usage
 
 ```bash
-python cli.py <image-or-folder> [--lang finnish] [--mode Balanced] [--device cuda]
+python cli.py <image-or-folder> [--lang finnish] [--mode Balanced] [--cyrillic] [--device cuda]
              [--doc-type Historical_Manuscript] [--rerun] [--alternative]
 
 # In Docker

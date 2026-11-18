@@ -5,30 +5,70 @@
     "detection_model_file": "checkpoint_best_total.pth",
     "paddle_det_model": "PaddlePaddle/PP-OCRv6_medium_det_onnx",
     "paddle_layout_model": "PaddlePaddle/PP-DocLayout_plus-L_onnx",
-    "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier"
+    "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier",
+    "cyrillic_recognition_model": "Kansallisarkisto/cyrillic-large-handwritten"
   },
-  "general": {
-    "description": "Microsoft TrOCR large handwritten base model",
-    "recognition_model": "microsoft/trocr-large-handwritten"
-  },
-  "estonian": {
-    "description": "Estonian 19th-century manuscripts",
-    "recognition_model": "Kansallisarkisto/estonian-large-handwritten"
-  },
+
   "finnish": {
-    "description": "Finnish multi-century HTR",
+    "name": "Finnish (TrOCR)",
+    "description": "Finnish multi-century handwriting, 16th–20th century. TrOCR model, RF-DETR detection.",
     "recognition_model": "Kansallisarkisto/multicentury-htr-model"
+  },
+  "finnish_ppocr": {
+    "name": "Finnish (PP-OCRv6)",
+    "description": "Finnish handwritten and typewritten text, 16th–20th century. PP-OCRv6 model, Paddle detection.",
+    "db_language": "finnish",
+    "recognizer": "ppocr",
+    "ppocr_model": "Kansallisarkisto/multicentury-ppocrv6-medium",
+    "detector": "paddle"
   },
   "swedish": {
-    "description": "Swedish multi-century HTR",
+    "name": "Swedish (TrOCR)",
+    "description": "Swedish multi-century handwriting, 16th–20th century. TrOCR model, RF-DETR detection.",
     "recognition_model": "Kansallisarkisto/multicentury-htr-model"
   },
+  "swedish_ppocr": {
+    "name": "Swedish (PP-OCRv6)",
+    "description": "Swedish handwritten and typewritten text, 16th–20th century. PP-OCRv6 model, Paddle detection.",
+    "db_language": "swedish",
+    "recognizer": "ppocr",
+    "ppocr_model": "Kansallisarkisto/multicentury-ppocrv6-medium",
+    "detector": "paddle"
+  },
+  "estonian": {
+    "name": "Estonian (TrOCR)",
+    "description": "Estonian historical handwriting. TrOCR model, RF-DETR detection.",
+    "recognition_model": "Kansallisarkisto/estonian-large-handwritten"
+  },
+  "estonian_ppocr": {
+    "name": "Estonian (PP-OCRv6)",
+    "description": "Estonian handwritten and typewritten text. PP-OCRv6 model, Paddle detection.",
+    "db_language": "estonian",
+    "recognizer": "ppocr",
+    "ppocr_model": "Kansallisarkisto/estonian-ppocrv6-medium",
+    "detector": "paddle"
+  },
   "latvian": {
-    "description": "Latvian historical texts",
+    "name": "Latvian (TrOCR)",
+    "description": "Latvian historical handwriting. TrOCR model, RF-DETR detection.",
     "recognition_model": "Kansallisarkisto/latvian-large-handwritten"
   },
+  "latvian_ppocr": {
+    "name": "Latvian (PP-OCRv6)",
+    "description": "Latvian handwritten and typewritten text, also printed books. PP-OCRv6 model, Paddle detection.",
+    "db_language": "latvian",
+    "recognizer": "ppocr",
+    "ppocr_model": "Kansallisarkisto/latvian-ppocrv6-medium",
+    "detector": "paddle"
+  },
   "russian": {
-    "description": "Historical Russian Cyrillic handwriting",
+    "name": "Russian (Cyrillic, TrOCR)",
+    "description": "Russian-language Cyrillic handwriting from Estonian, Finnish and Latvian archives. Every line is read as Cyrillic.",
     "cyrillic_recognition_model": "Kansallisarkisto/cyrillic-large-handwritten"
+  },
+  "general": {
+    "name": "General (TrOCR base)",
+    "description": "Microsoft TrOCR large handwritten base model (trained on English handwriting).",
+    "recognition_model": "microsoft/trocr-large-handwritten"
   }
 }

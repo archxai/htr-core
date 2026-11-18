@@ -4,7 +4,7 @@ Handwritten Text Recognition (HTR) for historical documents. Transcribes images 
 
 ## Supported Languages
 
-Finnish, Swedish, Estonian, Latvian, Russian (Cyrillic), and general base model supported languages. See [addinglanguages.md](addinglanguages.md) to add languages or mixed latin/cyrillic profiles, and [fullreadme.md](fullreadme.md) for configuration.
+Finnish, Swedish, Estonian and Latvian (each with a TrOCR and a PP-OCRv6 model), Russian (Cyrillic) and a general base model. Cyrillic lines in latin-script documents can be detected and read with the Cyrillic model by ticking "Also detect Cyrillic lines" (API: `cyrillic=true`). See [fullreadme.md](fullreadme.md#supported-languages) for the models and [addinglanguages.md](addinglanguages.md) to add languages.
 
 ## Quick Start
 
