@@ -17,12 +17,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import (MODE_CONFIDENCE_THRESHOLDS, MAX_ENGINES, SHARED_MODELS,
-                     get_language_config, global_nafrec_options)
+                     detection_setting, detector_for, get_language_config,
+                     global_nafrec_options)
 from .model_resolver import find_optional_file, resolve_dir, resolve_file
 from .models import LineResult, PageResult, RegionResult
 
@@ -38,8 +40,12 @@ RECORDED_SETTINGS = (
     "use_ppocr", "ppocr_img_height", "ppocr_img_width_min", "ppocr_img_width_max",
     "trocr_batch_size", "classifier_default_label", "fp16_rec", "fp16_det", "enable_tensorrt",
     "paddle_layout_threshold", "paddle_det_thresh", "paddle_det_box_thresh",
-    "paddle_det_unclip_ratio", "paddle_layout_ignore_classes",
+    "paddle_det_unclip_ratio", "paddle_layout_ignore_classes", "paddle_det_limit_side_len",
+    "paddle_det_limit_type",
 )
+# Settings that only apply to one of the detectors (left out for the other one)
+RFDETR_ONLY_SETTINGS = ("confidence_threshold", "tile_size", "tile_overlap", "tiles_across",
+                        "tile_iou_threshold")
 
 
 # =============================================================================
@@ -64,7 +70,8 @@ def build_nafrec_options(language: str, mode: str) -> Dict[str, Any]:
         "alto_xml": 0, "page_xml": 0, "output_json": 0,
     }
 
-    detector = lang_options.get("detector", global_nafrec_options().get("detector", "rfdetr"))
+    detector = detector_for(lang)
+    options["detector"] = detector
     if detector == "rfdetr":
         det_model = SHARED_MODELS["detection_model"]
         options["detection_model_path"] = resolve_file(
@@ -72,8 +79,7 @@ def build_nafrec_options(language: str, mode: str) -> Dict[str, Any]:
         options["region_model_name"] = det_model
         options["line_model_name"] = det_model
     elif detector == "paddle":
-        options["line_model_name"] = lang_options.get("paddle_det_model_path", "Default")
-        options["region_model_name"] = lang_options.get("paddle_layout_model_path", "None")
+        options.update(_paddle_options(lang, lang_options))
 
     has_latin = False
     if lang["recognizer"] == "ppocr" and lang.get("ppocr_model"):
@@ -83,7 +89,6 @@ def build_nafrec_options(language: str, mode: str) -> Dict[str, Any]:
         if lang.get("ppocr_char_dict_file"):
             options["ppocr_char_dict_path"] = resolve_file(spec, lang["ppocr_char_dict_file"])
         else:
-            import os
             char_dict = find_optional_file(os.path.dirname(model_path), ("*dict*.txt",))
             if char_dict:
                 options["ppocr_char_dict_path"] = char_dict
@@ -112,7 +117,45 @@ def build_nafrec_options(language: str, mode: str) -> Dict[str, Any]:
 
     options.update(global_nafrec_options())
     options.update(lang_options)
+    options["detector"] = detector  # resolved above with the same precedence
     options["confidence_threshold"] = MODE_CONFIDENCE_THRESHOLDS[mode]
+    return options
+
+
+NO_LAYOUT_NAME = "None (whole page as one region)"
+
+
+def _paddle_options(lang: Dict[str, Any], lang_options: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Paddle detector models: a DB text line detection model (required) and an
+    optional PP-DocLayout layout model for the regions. Paths given directly in
+    nafrec_options (paddle_det_model_path, ...) take precedence.
+    """
+    options: Dict[str, Any] = {}
+
+    # Model names recorded in Texts.model_details (repo id, or the given path)
+    if "paddle_det_model_path" in lang_options:
+        options["line_model_name"] = lang_options["paddle_det_model_path"]
+    else:
+        det_model = detection_setting(lang, "paddle_det_model")
+        if not det_model:
+            raise ValueError("detector 'paddle' needs a paddle_det_model")
+        options["paddle_det_model_path"] = resolve_file(
+            det_model, detection_setting(lang, "paddle_det_model_file"), ("*.onnx",))
+        options["line_model_name"] = det_model
+
+    if "paddle_layout_model_path" in lang_options:
+        options["region_model_name"] = lang_options["paddle_layout_model_path"] or NO_LAYOUT_NAME
+    else:
+        layout_model = detection_setting(lang, "paddle_layout_model")
+        if layout_model:
+            options["paddle_layout_model_path"] = resolve_file(
+                layout_model, detection_setting(lang, "paddle_layout_model_file"), ("*.onnx",))
+            labels = detection_setting(lang, "paddle_layout_labels_file")
+            if labels and "paddle_layout_labels_path" not in lang_options:
+                options["paddle_layout_labels_path"] = (
+                    labels if os.path.isfile(labels) else resolve_file(layout_model, labels))
+        options["region_model_name"] = layout_model or NO_LAYOUT_NAME
     return options
 
 
@@ -262,6 +305,12 @@ class EngineRegistry:
 # nafrec page -> PageResult
 # =============================================================================
 
+def _applies(setting: str, detector: Optional[str]) -> bool:
+    if detector == "paddle":
+        return setting not in RFDETR_ONLY_SETTINGS
+    return not setting.startswith("paddle_")
+
+
 def _native(value: Any) -> Any:
     """numpy scalars/arrays -> plain Python (JSON / asyncpg safe)."""
     if hasattr(value, "tolist"):
@@ -341,7 +390,8 @@ def build_page_result(result: Optional[Tuple[Dict[str, Any], Any]], *,
         "language_profile": language,
         "inference_mode": mode,
         "devices": list(getattr(engine, "devices", []) or []),
-        "settings": {k: _native(args[k]) for k in RECORDED_SETTINGS if k in args},
+        "settings": {k: _native(args[k]) for k in RECORDED_SETTINGS
+                     if k in args and _applies(k, args.get("detector"))},
         "unavailable_from_nafrec": ["Text_Lines.orientation"],
     }
 

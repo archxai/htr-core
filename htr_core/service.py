@@ -24,7 +24,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 import httpx
 from PIL import Image
 
-from .config import INFERENCE_MODES, TMP_DIR, get_language_config
+from .config import INFERENCE_MODES, TMP_DIR, engine_mode, get_language_config
 from .database import AsyncArchXAIDatabaseHandler
 from .engine import EngineRegistry, build_page_result
 from .exceptions import HTRCoreError
@@ -138,7 +138,8 @@ class HTRService:
         os.close(fd)
         try:
             await asyncio.to_thread(image.save, path, format="PNG", compress_level=1)
-            async with self.registry.use(language, mode) as engine:
+            # Paddle profiles share one engine for all modes (see config.engine_mode)
+            async with self.registry.use(language, engine_mode(language, mode)) as engine:
                 result = await asyncio.to_thread(engine.process, path)
                 return build_page_result(result, language=language, mode=mode, engine=engine)
         finally:

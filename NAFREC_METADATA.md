@@ -23,7 +23,8 @@ What htr-core stores in each db-core column since inference moved to nafrec, and
 | db-core column / data | Why | What is stored |
 |-----------------------|-----|----------------|
 | `Text_Lines.orientation` | nafrec merges RF-DETR classes 2–5 (`class_id >= 2` in `seg_inference.predict_masks`) and drops the class | NULL (pre-nafrec htr-core hard-coded `upright`, it never computed it either). Needs an upstream nafrec change to return line class ids |
-| `Text_Segments.category` (specific type) | nafrec names every region `"paragraph"`; Paddle layout class names are dropped in `predict_single_image` | `text_region` |
+| `Text_Segments.category` (specific type) | nafrec names every region `"paragraph"`; with the Paddle detector the PP-DocLayout class (text, paragraph_title, table, ...) is dropped in `predict_single_image` | `text_region` |
+| Paddle line orientation | The Paddle DB text detector gives quadrilaterals without orientation either | NULL |
 | `Text_Language_Detections` from nafrec | nafrec gives one language code without confidence (column is NOT NULL) | Filled from the langdetect service only |
 | Line detection confidence, script, script confidence, PC25/PC50/PC75, N_LONG_ROWTEXT | No dedicated db-core columns | `Texts.model_details` |
 | All `Pictures_Metadata` file/EXIF columns | nafrec only knows width/height | Extracted by htr-core from the original upload |

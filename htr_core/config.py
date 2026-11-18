@@ -13,6 +13,7 @@ shared by all languages:
 
     {
       "_shared": {
+        "detector": "rfdetr",
         "detection_model": "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl",
         "detection_model_file": "checkpoint_best_total.pth",
         "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier"
@@ -61,11 +62,32 @@ DB_LANGUAGE_MAX_LENGTH = 10
 # =============================================================================
 
 DEFAULT_SHARED_MODELS: Dict[str, Any] = {
+    # Detector used by languages that don't set "detector": "rfdetr" or "paddle"
+    "detector": "rfdetr",
+    # RF-DETR: text regions and lines from one model
     "detection_model": "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl",
     "detection_model_file": "checkpoint_best_total.pth",
+    # Paddle: DB text line detection model + optional PP-DocLayout layout model
+    # (regions). Without a layout model the whole page is one region.
+    # *_file = None: the only .onnx file in the repo / directory.
+    "paddle_det_model": "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+    "paddle_det_model_file": None,
+    "paddle_layout_model": "PaddlePaddle/PP-DocLayout_plus-L_onnx",
+    "paddle_layout_model_file": None,
+    # Class names of the layout model, one per line (None: nafrec's built-in
+    # PP-DocLayout_plus-L classes). A file in paddle_layout_model, or a path.
+    "paddle_layout_labels_file": None,
     "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier",
     "script_classification_model_file": None,  # None = the only .pt/.pth file in the repo
 }
+
+DETECTORS = ("rfdetr", "paddle")
+
+# Detection fields a language may override (for detector "paddle")
+LANGUAGE_DETECTION_FIELDS = (
+    "paddle_det_model", "paddle_det_model_file",
+    "paddle_layout_model", "paddle_layout_model_file", "paddle_layout_labels_file",
+)
 
 # =============================================================================
 # Runtime settings
@@ -172,6 +194,17 @@ def _normalize_language(lang: str, config: Any) -> Optional[Dict[str, Any]]:
             "'recognition_model'. Please update the entry (see addinglanguages.md).", lang, repo)
         config.setdefault("recognition_model", repo)
 
+    detector = config.get("detector")
+    if detector is not None and detector not in DETECTORS:
+        logger.error("languages.json: %r has unknown detector %r (use %s), skipped",
+                     lang, detector, " or ".join(DETECTORS))
+        return None
+    nafrec_detector = (config.get("nafrec_options") or {}).get("detector")
+    if nafrec_detector is not None and nafrec_detector not in DETECTORS:
+        logger.error("languages.json: %r: nafrec_options.detector %r is not supported by htr-core "
+                     "(use %s), skipped", lang, nafrec_detector, " or ".join(DETECTORS))
+        return None
+
     recognizer = config.get("recognizer", "trocr")
     if recognizer not in ("trocr", "ppocr"):
         logger.error("languages.json: %r has unknown recognizer %r, skipped", lang, recognizer)
@@ -221,6 +254,10 @@ def _load_languages() -> Dict[str, Dict[str, Any]]:
 
     shared = dict(DEFAULT_SHARED_MODELS)
     shared.update(data.get("_shared") or {})
+    if shared.get("detector") not in DETECTORS:
+        logger.error("languages.json: _shared.detector %r is not supported, using rfdetr",
+                     shared.get("detector"))
+        shared["detector"] = "rfdetr"
 
     normalized: Dict[str, Dict[str, Any]] = {}
     for lang, config in data.items():
@@ -249,6 +286,35 @@ def get_language_config(language: str) -> Dict[str, Any]:
         available = ", ".join(sorted(LANGUAGE_MAP)) or "none"
         raise ValueError(f"Language '{language}' not found. Available languages: {available}")
     return LANGUAGE_MAP[lang_lower]
+
+
+def detector_for(config: Dict[str, Any]) -> str:
+    """
+    Detector of a language: its "detector", else nafrec_options.detector, else
+    the "detector" in NAFREC_OPTIONS, else _shared.detector.
+    """
+    return (config.get("detector")
+            or (config.get("nafrec_options") or {}).get("detector")
+            or global_nafrec_options().get("detector")
+            or SHARED_MODELS.get("detector")
+            or "rfdetr")
+
+
+def detection_setting(config: Dict[str, Any], key: str) -> Any:
+    """A detection model setting: the language's own value if it has the key, else _shared."""
+    return config[key] if key in config else SHARED_MODELS.get(key)
+
+
+def engine_mode(language: str, mode: str) -> str:
+    """
+    The inference mode an engine is started with. The modes only change the
+    RF-DETR confidence threshold, so with the Paddle detector all modes would
+    be identical engines: they share one ("Balanced") instead of loading the
+    same models up to three times.
+    """
+    if detector_for(get_language_config(language)) == "paddle":
+        return "Balanced"
+    return mode
 
 
 def primary_model(config: Dict[str, Any]) -> Optional[str]:

@@ -1,7 +1,10 @@
 {
   "_shared": {
+    "detector": "rfdetr",
     "detection_model": "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl",
     "detection_model_file": "checkpoint_best_total.pth",
+    "paddle_det_model": "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+    "paddle_layout_model": "PaddlePaddle/PP-DocLayout_plus-L_onnx",
     "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier"
   },
   "general": {

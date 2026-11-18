@@ -13,10 +13,18 @@ from huggingface_hub import hf_hub_download, snapshot_download
 
 MODEL_FIELDS = ("recognition_model", "processor", "cyrillic_recognition_model",
                 "cyrillic_processor", "ppocr_model")
+# Keep in sync with htr_core/config.py DEFAULT_SHARED_MODELS
 DEFAULT_SHARED = {
+    "detector": "rfdetr",
     "detection_model": "Kansallisarkisto/rfdetr-textline-textregion-detection-2xl",
     "detection_model_file": "checkpoint_best_total.pth",
+    "paddle_det_model": "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+    "paddle_det_model_file": None,
+    "paddle_layout_model": "PaddlePaddle/PP-DocLayout_plus-L_onnx",
+    "paddle_layout_model_file": None,
+    "paddle_layout_labels_file": None,
     "script_classification_model": "Kansallisarkisto/cyrillic-latin-textline-classifier",
+    "script_classification_model_file": None,
 }
 
 
@@ -44,35 +52,58 @@ def fetch(spec, filename=None):
         return False
 
 
+def collect_models(data):
+    """{(model, filename or None)} for every model the language profiles use."""
+    shared = dict(DEFAULT_SHARED)
+    shared.update(data.get("_shared") or {})
+    wanted = set()
+
+    def setting(config, key):
+        return config[key] if key in config else shared.get(key)
+
+    for lang, config in data.items():
+        if lang.startswith("_"):
+            continue
+        if isinstance(config, str):
+            config = {"recognition_model": config}
+        if "repo" in config:  # legacy format
+            if config.get("backend") == "remote-onnx":
+                continue
+            config = dict(config, recognition_model=config["repo"])
+
+        for field in MODEL_FIELDS:
+            if config.get(field):
+                wanted.add((config[field], None))
+
+        detector = (config.get("detector") or (config.get("nafrec_options") or {}).get("detector")
+                    or shared.get("detector") or "rfdetr")
+        if detector == "paddle":
+            options = config.get("nafrec_options") or {}
+            if "paddle_det_model_path" not in options and setting(config, "paddle_det_model"):
+                wanted.add((setting(config, "paddle_det_model"), setting(config, "paddle_det_model_file")))
+            layout = setting(config, "paddle_layout_model")
+            if "paddle_layout_model_path" not in options and layout:
+                wanted.add((layout, setting(config, "paddle_layout_model_file")))
+                labels = setting(config, "paddle_layout_labels_file")
+                if labels and not os.path.exists(labels):
+                    wanted.add((layout, labels))
+        else:
+            wanted.add((shared["detection_model"], shared.get("detection_model_file")))
+
+        has_latin = config.get("recognition_model") or config.get("ppocr_model")
+        if has_latin and config.get("cyrillic_recognition_model"):
+            wanted.add((shared["script_classification_model"],
+                        shared.get("script_classification_model_file")))
+    return wanted
+
+
 def main():
     lang_file = os.getenv("HTR_LANGUAGES_FILE", "languages.json")
     print(f"Loading languages from {lang_file}...")
     with open(lang_file, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    shared = dict(DEFAULT_SHARED)
-    shared.update(data.get("_shared") or {})
-    wanted = {(shared["detection_model"], shared.get("detection_model_file"))}
-
-    needs_classifier = False
-    for lang, config in data.items():
-        if lang.startswith("_"):
-            continue
-        if isinstance(config, str):
-            config = {"recognition_model": config}
-        has_latin = False
-        for field in MODEL_FIELDS:
-            if config.get(field):
-                wanted.add((config[field], None))
-        if config.get("recognition_model") or config.get("ppocr_model"):
-            has_latin = True
-        if has_latin and config.get("cyrillic_recognition_model"):
-            needs_classifier = True
-
-    if needs_classifier:
-        wanted.add((shared["script_classification_model"],
-                    shared.get("script_classification_model_file")))
-
+    wanted = collect_models(data)
     failed = [spec for spec, filename in sorted(wanted, key=str) if not fetch(spec, filename)]
     if failed:
         # Not fatal: missing models are downloaded at runtime on first use

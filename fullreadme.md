@@ -72,6 +72,8 @@ Configured in `languages.json` (see [addinglanguages.md](addinglanguages.md)):
 
 All profiles share the detection model `Kansallisarkisto/rfdetr-textline-textregion-detection-2xl`. Profiles with both a latin and a cyrillic model also use `Kansallisarkisto/cyrillic-latin-textline-classifier`.
 
+Instead of RF-DETR, a profile (or `_shared`, for all profiles) can use nafrec's Paddle detector with `"detector": "paddle"`: PP-OCRv6 text line detection (`PaddlePaddle/PP-OCRv6_medium_det_onnx`) plus an optional PP-DocLayout layout model for the regions (`PaddlePaddle/PP-DocLayout_plus-L_onnx`). See [addinglanguages.md](addinglanguages.md#detectors).
+
 ---
 
 ## Deployment
@@ -198,7 +200,7 @@ Service status, database availability and the running engines (`engines_running`
 | Balanced | 0.15 |
 | Accurate | 0.12 |
 
-With `"detector": "paddle"` the mode has no effect (Paddle uses its own thresholds).
+With `"detector": "paddle"` the mode has no effect (Paddle uses its own thresholds, set in `nafrec_options`), and all modes of the profile share one engine.
 
 ---
 
@@ -224,7 +226,7 @@ docker compose --profile batch run --rm htr-cli
 | `Texts.model_version` | Recognition model(s) nafrec actually used on the page |
 | `Texts.model_details` | nafrec version, all models with types and descriptions, settings, page statistics (PC, PC25, PC50, PC75, N_LONG_ROWTEXT), nafrec's language, and per line: detection confidence, script, script confidence |
 | `Texts.detected_language_code` | langdetect service; nafrec's language if the service gives nothing |
-| `Text_Segments` | nafrec regions: number (reading order), polygon, bbox, detection confidence (NULL for the full-page fallback region), line count |
+| `Text_Segments` | nafrec regions (RF-DETR, or the Paddle layout model): number (reading order), polygon, bbox, detection confidence (NULL for the full-page fallback region), line count |
 | `Text_Lines` | nafrec lines: text, recognition confidence, polygon, bbox, parent segment. `orientation` is NULL |
 | `Text_Language_Detections` | langdetect service (`detection_method` = fasttext) |
 | `Processing_Status` | Completed, or Failed with `error_log` |
@@ -237,7 +239,7 @@ Lines without recognized text are not stored (their count is in `model_details.p
 
 GPU support comes from nafrec and its ONNX Runtime extra:
 
-- **NVIDIA CUDA** (`gpu`, `gpu-cu12`, `gpu-optimum`): recommended. `NAFREC_OPTIONS={"fp16_rec": true, "fp16_det": true}` reduces memory; `"enable_tensorrt": true` speeds up PP-OCR/Paddle models.
+- **NVIDIA CUDA** (`gpu`, `gpu-cu12`, `gpu-optimum`): recommended. `NAFREC_OPTIONS={"fp16_rec": true, "fp16_det": true}` reduces memory; `"enable_tensorrt": true` speeds up PP-OCR/Paddle models (engines are built on the first request and cached in `./trt_enginecache`).
 - **AMD ROCm / MIGraphX** (`gpu-amd-rocm`, `gpu-amd-migraphx`): experimental in nafrec, requires a ROCm base image.
 - **CPU** (`cpu`, `cpu-openvino`).
 - DirectML and Apple MPS are not supported by nafrec; `ARCHXAI_DEVICE=directml` falls back to CPU.
