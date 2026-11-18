@@ -165,7 +165,8 @@ class HTRService:
         """Process a single image through the HTR pipeline."""
         import time
         start_time = time.time()
-        
+        doc_id: Optional[int] = None
+
         try:
             # Original file bytes (for metadata), RGB image (for processing)
             if isinstance(image_input, (str, Path)):
@@ -355,4 +356,6 @@ class HTRService:
             
         except Exception as e:
             logger.exception(f"HTR processing failed: {e}")
+            if doc_id is not None:
+                await self.db.update_status(doc_id, "Failed", "HTR_Inference", error=str(e)[:10000])
             raise HTRCoreError(f"HTR processing failed: {e}") from e
