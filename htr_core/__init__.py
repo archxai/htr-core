@@ -1,16 +1,12 @@
 """
 HTR Core Package
 ================
-High-performance Core engine for Handwritten Text Recognition using RF-DETR and TrOCR.
+Handwritten Text Recognition service for ArchXAI. Inference (text region and
+line detection, script classification, text recognition, reading order) is
+done by nafrec; htr-core adds preprocessing, language detection, storage and
+the db-core database records.
 """
-from .core import HTRStandaloneProcessor
-from .models import LineResult, RegionResult, TextRegionCategory
 from .config import LANGUAGE_MAP
+from .models import LineResult, PageResult, RegionResult
 
-__all__ = [
-    "HTRStandaloneProcessor",
-    "LineResult",
-    "RegionResult",
-    "TextRegionCategory",
-    "LANGUAGE_MAP",
-]
+__all__ = ["LANGUAGE_MAP", "LineResult", "PageResult", "RegionResult"]

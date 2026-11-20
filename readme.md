@@ -1,10 +1,10 @@
 # ArchXAI HTR-Core
 
-Handwritten Text Recognition (HTR) for historical documents. Transcribes images of handwritten text into digital text using AI models.
+Handwritten Text Recognition (HTR) for historical documents. Transcribes images of handwritten text into digital text using the [nafrec](https://github.com/Kansallisarkisto-AI/nafrec) HTR pipeline (RF-DETR detection, latin/cyrillic script classification, TrOCR / PP-OCRv6 recognition).
 
 ## Supported Languages
 
-Finnish, Swedish, Estonian, Latvian, Russian (Cyrillic), and general base model supported languages
+Finnish, Swedish, Estonian and Latvian (each with a TrOCR and a PP-OCRv6 model), Russian (Cyrillic) and a general base model. Cyrillic lines in latin-script documents can be detected and read with the Cyrillic model by ticking "Also detect Cyrillic lines" (API: `cyrillic=true`). See [fullreadme.md](fullreadme.md#supported-languages) for the models and [addinglanguages.md](addinglanguages.md) to add languages.
 
 ## Quick Start
 
@@ -22,7 +22,7 @@ docker compose up -d
 **CPU Version (slower, no GPU needed):**
 ```bash
 cd ../htr-core
-docker compose build
+NAFREC_EXTRA=cpu docker compose build
 docker compose up -d
 ```
 
@@ -139,7 +139,6 @@ docker compose down
 To remove everything including cached models:
 ```bash
 docker compose down -v
-rm -rf htr_models/
 ```
 
 ## Troubleshooting

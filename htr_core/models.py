@@ -1,62 +1,72 @@
 # htr_core/models.py
+"""Result models for one processed page (built from nafrec output, see engine.py)."""
 from __future__ import annotations
 
-from enum import Enum
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
 from pydantic import BaseModel, ConfigDict
 
-
-class TextRegionCategory(str, Enum):
-    """RF-DETR detection categories for text regions and lines."""
-    TEXT_REGION = "text_region"
-    TEXT_LINE_UPRIGHT = "text_line_upright"
-    TEXT_LINE_UPSIDE_DOWN = "text_line_upside_down"
-    TEXT_LINE_ROTATED_CW = "text_line_rotated_cw"
-    TEXT_LINE_ROTATED_CCW = "text_line_rotated_ccw"
+# Text_Segments.category for regions. nafrec names every region "paragraph"
+# (detected or not), so the category can't be more specific than this.
+REGION_CATEGORY = "text_region"
 
 
 class RegionResult(BaseModel):
-    """Result model for a detected text region (container/column)."""
+    """A text region in reading order (one Text_Segments row)."""
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    region_number: int
-    category: TextRegionCategory
-    coords: List[List[float]]  # Polygon coordinates [[x1,y1], [x2,y2], ...]
-    bbox: Tuple[int, int, int, int]  # (xmin, ymin, xmax, ymax)
-    confidence: float
+    region_number: int                         # 1-based, reading order
+    category: str = REGION_CATEGORY
+    name: Optional[str] = None                 # nafrec region name ("paragraph")
+    polygon: Optional[List[List[float]]] = None
+    bbox: Optional[Tuple[float, float, float, float]] = None   # (xmin, ymin, xmax, ymax)
+    detection_confidence: Optional[float] = None  # None for the synthetic full-page region
+    is_full_page_fallback: bool = False        # nafrec found no regions: whole page = one region
     line_count: int = 0
 
 
 class LineResult(BaseModel):
     """
-    Result model for a detected and recognized text line.
-    
-    Attributes:
-        line_number: Sequential line number in reading order (1-based)
-        text: Recognized text content
-        bbox: Bounding box (xmin, ymin, xmax, ymax) in image coordinates
-        detection_confidence: RF-DETR detection model confidence score [0, 1]
-        recognition_confidence: TrOCR recognition confidence score [0, 1]
-        segment_id: ID of the parent text region (from RF-DETR, coordinate-based hash)
-        polygon: Line polygon coordinates [[x1,y1], [x2,y2], ...]
-        orientation: Text line orientation (upright, upside_down, rotated_cw, rotated_ccw)
-        region_bbox: Bounding box of the parent text region (xmin, ymin, xmax, ymax)
-        region_polygon: Polygon coordinates of the parent text region
+    A recognized text line (one Text_Lines row).
+
+    recognition_confidence: text recognition confidence (TrOCR / PP-OCR), [0, 1]
+    detection_confidence:   line detection confidence (RF-DETR / Paddle), [0, 1]
+    orientation:            always None: nafrec does not report line orientation
+    script / script_confidence: "latin" / "cyrillic" when nafrec ran script
+                            classification (both a latin and a cyrillic model configured)
     """
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     line_number: int
     text: str
-    bbox: Tuple[int, int, int, int]  # (xmin, ymin, xmax, ymax)
-    detection_confidence: float
-    recognition_confidence: float
-    segment_id: Optional[str] = None  # Parent region ID (coordinate-based hash)
-    polygon: Optional[List[List[float]]] = None  # Line polygon coordinates
-    orientation: str = "upright"
-    region_bbox: Optional[Tuple[int, int, int, int]] = None  # Parent region bbox
-    region_polygon: Optional[List[List[float]]] = None  # Parent region polygon
+    bbox: Tuple[int, int, int, int]
+    recognition_confidence: Optional[float] = None
+    detection_confidence: Optional[float] = None
+    segment_id: Optional[str] = None           # region_number of the parent region, as str
+    polygon: Optional[List[List[float]]] = None
+    orientation: Optional[str] = None
+    region_bbox: Optional[Tuple[float, float, float, float]] = None
+    region_polygon: Optional[List[List[float]]] = None
+    script: Optional[str] = None
+    script_confidence: Optional[float] = None
 
     @property
-    def confidence(self) -> float:
+    def confidence(self) -> Optional[float]:
         """Alias for recognition_confidence for backward compatibility."""
         return self.recognition_confidence
+
+
+class PageResult(BaseModel):
+    """Everything htr-core keeps from one nafrec run."""
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    lines: List[LineResult] = []
+    regions: List[RegionResult] = []
+    confidence: Optional[float] = None         # mean recognition confidence of `lines`
+    language: Optional[str] = None             # nafrec (py3langid) language, ISO 639-1
+    model_version: str = "unknown"             # recognition model(s) actually used
+    model_details: Dict[str, Any] = {}         # -> Texts.model_details
+
+    @property
+    def text(self) -> str:
+        return "\n".join(line.text for line in self.lines)
