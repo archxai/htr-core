@@ -39,7 +39,16 @@ RUN pip install --no-cache-dir --break-system-packages "huggingface-hub>=1.0" &&
     python3 download_models.py
 
 # 3. nafrec (installed before the project so that code changes don't reinstall it)
-RUN pip install --no-cache-dir --break-system-packages "nafrec[${NAFREC_EXTRA}]${NAFREC_VERSION}"
+#    For the CUDA 13 extras, also install the CUDA libraries ONNX Runtime's CUDA
+#    provider links against (curand, cufft, cudart, nvrtc, cuDNN). PyTorch no
+#    longer pulls these in, and without them the provider fails to load at
+#    runtime with "libcurand.so.10: cannot open shared object file".
+RUN case "${NAFREC_EXTRA}" in \
+      gpu|gpu-optimum) ORT_CUDA="onnxruntime-gpu[cuda,cudnn]" ;; \
+      *) ORT_CUDA="" ;; \
+    esac && \
+    pip install --no-cache-dir --break-system-packages \
+      "nafrec[${NAFREC_EXTRA}]${NAFREC_VERSION}" ${ORT_CUDA}
 
 # 4. Project
 COPY . .
