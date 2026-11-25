@@ -171,6 +171,12 @@ class HTRService:
 
         cyrillic: also detect Cyrillic lines (script classification + the shared
         cyrillic model). Only for latin profiles (cyrillic_support "optional").
+
+        Logic for rerun + alternative:
+        - rerun=True, alternative=False: DELETE old records first, then save new.
+        - rerun=True, alternative=True:  KEEP old records (they become alternatives),
+                                         then save new as an additional record.
+        - rerun=False:                   Standard cache/inference logic (no deletion).
         """
         start_time = time.time()
         language = language.lower()
@@ -205,6 +211,7 @@ class HTRService:
             image_bytes = buffer.getvalue()
             file_hash = self.calculate_sha256(image_bytes)
 
+            # Cache check: only if NOT a forced reprocess
             if not rerun and not alternative:
                 existing_text = await self.db.get_transcription(file_hash)
                 if existing_text:
@@ -212,8 +219,24 @@ class HTRService:
                     return {"status": "cached", "text": existing_text, "hash": file_hash,
                             "confidence": None, "cached": True}
 
-            if rerun:
+            # ------------------------------------------------------------------
+            # CRITICAL LOGIC FIX:
+            # Only DELETE old records if 'rerun' is True AND 'alternative' is False.
+            # If alternative=True, we PRESERVE the old records (they become "alternatives")
+            # and simply add the new result as an additional record.
+            # ------------------------------------------------------------------
+            if rerun and not alternative:
+                logger.info(
+                    "Force re-process requested with alternative=False: "
+                    f"Deleting old records for hash {file_hash}"
+                )
                 await self.db.clear_image_data(file_hash)
+            elif rerun and alternative:
+                logger.info(
+                    "Force re-process requested with alternative=True: "
+                    f"Preserving old records for hash {file_hash}"
+                )
+            # ------------------------------------------------------------------
 
             # Pictures_Metadata from the ORIGINAL file (format, EXIF, ...)
             metadata = extract_metadata_from_bytes(original_bytes, original_filename)
@@ -233,6 +256,8 @@ class HTRService:
 
             storage_key = self.storage.upload_image(image_bytes, file_hash)
 
+            # force_new_picture=True ensures we REUSE existing picture/doc
+            # when alternative=True (multiple transcriptions for same image)
             doc_id, pic_id = await self.db.initialize_document(
                 doc_type=doc_type,
                 storage_key=storage_key,
