@@ -122,6 +122,7 @@ class LanguageInfo(BaseModel):
     language: str                       # stored in Texts.user_chosen_language
     repo_id: Optional[str] = None       # main recognition model
     description: Optional[str] = None
+    short_description: Optional[str] = None
     recognizer: str = "trocr"           # trocr | ppocr
     detector: str = "rfdetr"            # rfdetr | paddle
     cyrillic: str = "none"              # none | optional (cyrillic=true allowed) | always
@@ -264,6 +265,7 @@ async def list_languages():
             language=config.get("db_language") or lang_code,
             repo_id=primary_model(config),
             description=config.get("description"),
+            short_description=config.get("short_description"),
             recognizer=config.get("recognizer", "trocr"),
             detector=detector_for(config),
             cyrillic=cyrillic_support(config),

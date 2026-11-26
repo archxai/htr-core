@@ -1,5 +1,3 @@
-# htr-core/UI/ui.py
-
 from pathlib import Path
 import base64
 import io
@@ -36,9 +34,16 @@ IMAGES_API_URL = os.getenv("IMAGES_API_URL", "http://data-retriever:8000")
 PROCESS_URL = f"{API_BASE_URL}/process"
 LANGUAGES_URL = f"{API_BASE_URL}/languages"
 
+try:
+    accessibility_statement = Path(
+        BASE_DIR / "content" / "accessibility_statement.md"
+    ).read_text(encoding="utf-8")
+except FileNotFoundError:
+    accessibility_statement = "Accessibility statement not configured. You will need to create and configure an accessibility statement for your deployment of this service."
+
 # Used only if the API's /languages can't be reached
 DEFAULT_LANGUAGES = [
-    {"code": code, "name": code.capitalize(), "description": None, "cyrillic": "optional"}
+    {"code": code, "name": code.capitalize(), "short_description": None, "description": None, "cyrillic": "optional"}
     for code in ("estonian", "finnish", "latvian", "swedish")
 ]
 
@@ -103,7 +108,7 @@ def get_css_with_theme():
     --text-header: {txt.get("header", "#f8fafc")};
     --border-default: {brd.get("default", "#1e3a5f")};
     --border-input: {brd.get("input_default", "#334155")};
-    --border-focus: {brd.get("border-focus", "#38bdf8")};
+    --border-focus: {brd.get("input_focus", "#38bdf8")};
     --accent-primary: {acc.get("primary", "#2563eb")};
     --accent-hover: {acc.get("hover", "#1d4ed8")};
     --accent-glow: {acc.get("glow", "#38bdf8")};
@@ -161,6 +166,7 @@ def get_languages():
                     profiles.append({
                         "code": lang["code"],
                         "name": lang.get("name") or lang["code"].capitalize(),
+                        "short_description": lang.get("short_description"),
                         "description": lang.get("description"),
                         "cyrillic": lang.get("cyrillic", "none"),
                         "cyrillic_model": lang.get("cyrillic_model"),
@@ -185,8 +191,10 @@ def language_choices(profiles):
     choices = []
     for p in profiles:
         label = p["name"]
-        if p.get("description"):
-            label = f"{label} — {p['description']}"
+        # Use short_description for dropdown if available, otherwise fall back to description
+        short_desc = p.get("short_description") or p.get("description")
+        if short_desc:
+            label = f"{label} — {short_desc}"
         choices.append((label, p["code"]))
     return choices
 
@@ -200,16 +208,27 @@ def language_details(code):
     if profile.get("description"):
         parts.append(profile["description"])
     models = []
+
     if profile.get("repo_id"):
-        models.append(f"Recognition model: `{profile['repo_id']}`")
+        models.append(
+            f"**Recognition model:**  \n`{profile['repo_id']}`"
+        )
+
     if profile.get("detector"):
-        models.append(f"Detection: {'Paddle' if profile['detector'] == 'paddle' else 'RF-DETR'}")
+        detector = "Paddle" if profile["detector"] == "paddle" else "RF-DETR"
+        models.append(
+            f"**Detection:**  \n{detector}"
+        )
+
     if profile.get("cyrillic") == "always":
-        models.append("All lines are read as Cyrillic")
+        models.append("**Cyrillic:**  \nAll lines are read as Cyrillic")
     elif profile.get("cyrillic") == "optional" and profile.get("cyrillic_model"):
-        models.append(f"Optional Cyrillic model: `{profile['cyrillic_model']}`")
+        models.append(
+            f"**Optional Cyrillic model:**  \n`{profile['cyrillic_model']}`"
+        )
+
     if models:
-        parts.append("  \n".join(models))
+        parts.append("\n\n".join(models))
     return "\n\n".join(parts)
 
 
@@ -484,7 +503,7 @@ PROFILES = {p["code"]: p for p in available_profiles}
 default_language = "finnish" if "finnish" in PROFILES else available_profiles[0]["code"]
 
 
-with gr.Blocks(title="Handwritten Text Recognition") as demo:
+with gr.Blocks(title="Text Recognition by ArchXAI") as demo:
     logo_base64 = image_to_base64(LOGO_PATH)
 
     gr.HTML(
@@ -496,11 +515,12 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                 alt="Application logo"
             />
             <div id="app-header-text">
-                <h1>Handwritten Text Recognition</h1>
+                <h1>Text Recognition by ArchXAI</h1>
                 <p>
-                    Transform handwritten manuscript pages (one page at a time) into digital text using advanced AI HTR. ArchXAI system automatically detects text lines
-                    and transcribes them in real-time, preserving the natural reading order of your documents. 
-                    Note! currently only supports image files of manuscript pages, not PDFs or multi-page documents.
+                    Transform images of handwritten or typewritten documents into digital text using AI-powered HTR and OCR. The ArchXAI system automatically detects text regions and transcribes their content while preserving the natural reading order of the document.
+                </p>
+                <p>
+                    Note: Currently, the system supports single-page image files only. PDFs and multi-page documents are not supported.
                 </p>
             </div>
         </div>
@@ -510,7 +530,7 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
     # =============================================================================
     # TABS
     # =============================================================================
-    with gr.Tabs():
+    with gr.Tabs() as tabs:
         # -------------------------------------------------------------------------
         # Tab 1: About (default visible)
         # -------------------------------------------------------------------------
@@ -518,78 +538,91 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
             gr.HTML(
                 f"""
                 <div style="padding: 20px; max-width: 800px; margin: 0 auto;">
-                    <h2 style="color: #38bdf8; margin-bottom: 20px;">About This Demo</h2>
+                    <h2 style="margin-bottom: 20px;">About This Demo</h2>
                     
-                    <p style="font-size: 16px; line-height: 1.6; color: #e5e7eb; margin-bottom: 20px;">
-                        This is a public demonstration of the <strong>ArchXAI Handwritten Text Recognition (HTR) system</strong>. 
-                        The system uses advanced AI models to automatically transcribe images of handwritten historical documents 
-                        into digital text, preserving the natural reading order of the original documents.
+                    <p style="font-size: 15px; line-height: 1.6; margin-bottom: 20px;">
+                        This public demo provides access to different <strong>text recognition models</strong> 
+                        for historical documents. You can select a model based on the language and type of document 
+                        you want to process.
                     </p>
                     
-                    <h3 style="color: #38bdf8; margin-top: 30px; margin-bottom: 15px;">Supported Languages</h3>
-                    <ul style="color: #94a3b8; line-height: 1.8; font-size: 15px;">
+                    <h3 style="margin-top: 30px; margin-bottom: 15px;">Supported Languages</h3>
+                    <p style="font-size: 15px;">
+                        Recognition models are available for:
+                    </p>
+                    <ul style="line-height: 1.8; font-size: 15px;">
                         <li>Finnish</li>
                         <li>Swedish</li>
                         <li>Estonian</li>
                         <li>Latvian</li>
                         <li>Russian (Cyrillic)</li>
-                        <li>+General via TR-OCR large handwritten</li>
                     </ul>
+                    <p style="font-size: 15px;">
+                        A general handwritten recognition model is also available.
+                    </p>
                     
-                    <h3 style="color: #f97316; margin-top: 30px; margin-bottom: 15px;">⚠️ Important Notice</h3>
+                    <h3 style="margin-top: 30px; margin-bottom: 15px;">⚠️ Important Notice</h3>
                     <div style="background: rgba(249, 115, 22, 0.15); border: 1px solid #f97316; border-radius: 8px; padding: 20px; margin-bottom: 20px;">
-                        <p style="color: #e5e7eb; font-size: 15px; line-height: 1.6; margin: 0;">
+                        <p style="font-size: 15px; line-height: 1.6; margin: 0;">
                             <strong>This is a public demo environment.</strong><br><br>
                             <strong>Do NOT upload:</strong>
                         </p>
-                        <ul style="color: #fca5a5; line-height: 1.8; font-size: 14px; margin-top: 10px;">
+                        <ul style="line-height: 1.8; font-size: 15px; margin-top: 10px;">
                             <li>Personal documents containing sensitive information</li>
                             <li>Private or confidential records</li>
                             <li>Documents with restricted or classified content</li>
                             <li>Any material that should not be shared publicly</li>
                         </ul>
-                        <p style="color: #94a3b8; font-size: 14px; margin-top: 15px; margin-bottom: 0;">
-                            All uploaded images are processed and stored for undefined time for demonstration purposes. 
-                            Use only sample or test images that you have permission to process.
-                        </p>
-                    </div>
-                    
-                    <h3 style="color: #38bdf8; margin-top: 30px; margin-bottom: 15px;">About the ArchXAI Project</h3>
-                    <p style="color: #94a3b8; font-size: 15px; line-height: 1.6; margin-bottom: 20px;">
-                        ArchXAI is a research project focused on developing AI tools for digitizing and analyzing 
-                        historical documents. This demo showcases our Handwritten Text Recognition technology, 
-                        which can automatically transcribe handwritten manuscripts from the Baltic and Nordic regions.
-                    </p>
-                    
-                    <div style="text-align: center; margin-top: 30px;">
-                        <a href="{ARCHXAI_WEBSITE}" target="_blank" style="
-                            display: inline-block;
-                            background: #2563eb;
-                            color: white;
-                            padding: 12px 24px;
-                            border-radius: 8px;
-                            text-decoration: none;
-                            font-weight: bold;
-                            font-size: 16px;
-                            transition: background 0.2s;
-                        " onmouseover="this.style.background='#1d4ed8'" onmouseout="this.style.background='#2563eb'">
-                            Learn More About ArchXAI →
-                        </a>
-                    </div>
-                    
-                    <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #334155; text-align: center;">
-                        <p style="color: #64748b; font-size: 13px;">
-                            This demo is part of the Central Baltic Programme project ArchXAI
+                        <p style="font-size: 15px; margin-top: 15px; margin-bottom: 0;">
+                            All uploaded images are stored for undefined time for demonstration purposes. 
+                            Only upload images that you have permission to process.
                         </p>
                     </div>
                 </div>
                 """
             )
 
+            # Main call to action
+            with gr.Row():
+                try_recognition_button = gr.Button(
+                    "Try Text Recognition →",
+                    variant="primary",
+                    elem_id="try-recognition-button",
+                )
+
+            gr.HTML(
+            f"""
+            <div style="padding: 0 20px 20px; max-width: 800px; margin: 0 auto;">
+                <div style="margin-top: 20px; border-top: 1px solid #334155; text-align: center;">
+                    <h3 style="margin-top: 30px; margin-bottom: 10px;">About the ArchXAI Project</h3>
+                    <p style="font-size: 15px; line-height: 1.6;">
+                        ArchXAI is a research project focused on developing AI tools for digitizing and analyzing 
+                        historical documents.
+                    </p>
+                    <div style="text-align: center; margin-top: 10px;">
+                        <a href="{ARCHXAI_WEBSITE}" target="_blank">
+                            Learn More About ArchXAI
+                        </a>
+                    </div>
+                    <p style="font-size: 14px; margin-top: 10px;">
+                        This demo is part of the Central Baltic Programme project ArchXAI
+                    </p>
+                </div>
+            </div>
+            """
+            )
+
+            with gr.Accordion(
+                "Accessibility statement",
+                open=False,
+                elem_classes=["accessibility-statement"],
+            ):
+                gr.Markdown(accessibility_statement)
+
         # -------------------------------------------------------------------------
-        # Tab 2: HTR Recognition
+        # Tab 2: Text Recognition
         # -------------------------------------------------------------------------
-        with gr.Tab("HTR Recognition", id="recognition"):
+        with gr.Tab("Text Recognition", id="recognition"):
             with gr.Row():
                 with gr.Column(scale=1, elem_classes=["htr-panel"]):
                     image_input = gr.Image(
@@ -604,36 +637,38 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                         elem_classes=["dark-dropdown"],
                     )
 
-                    language_info = gr.Markdown(language_details(default_language))
+                    with gr.Accordion("Model info", open=False):
+                        language_info = gr.Markdown(language_details(default_language))
 
-                    cyrillic_input = gr.Checkbox(
-                        label="Also detect Cyrillic lines",
-                        **{k: v for k, v in cyrillic_checkbox_state(default_language).items()
-                           if k in ("value", "interactive", "info")},
-                    )
+                    with gr.Accordion("Advanced Settings", open=False):
+                        cyrillic_input = gr.Checkbox(
+                            label="Also detect Cyrillic lines",
+                            **{k: v for k, v in cyrillic_checkbox_state(default_language).items()
+                            if k in ("value", "interactive", "info")},
+                        )
 
-                    language_input.change(
-                        fn=on_language_change,
-                        inputs=language_input,
-                        outputs=[language_info, cyrillic_input],
-                    )
+                        language_input.change(
+                            fn=on_language_change,
+                            inputs=language_input,
+                            outputs=[language_info, cyrillic_input],
+                        )
 
-                    doc_type_input = gr.Textbox(
-                        value="Historical_Manuscript",
-                        label="Document type",
-                    )
+                        doc_type_input = gr.Textbox(
+                            value="Historical_Manuscript",
+                            label="Document type",
+                        )
 
-                    rerun_input = gr.Checkbox(
-                        value=False,
-                        label="Force re-process",
-                        info="Run processing again even if a result already exists."
-                    )
+                        rerun_input = gr.Checkbox(
+                            value=False,
+                            label="Force re-process",
+                            info="Run processing again even if a result already exists."
+                        )
 
-                    alternative_input = gr.Checkbox(
-                        value=False,
-                        label="Store as alternative result",
-                        info="Save the result as an alternative version instead of replacing the current one."
-                    )
+                        alternative_input = gr.Checkbox(
+                            value=False,
+                            label="Store as alternative result",
+                            info="Save the result as an alternative version instead of replacing the current one."
+                        )
 
                     submit_button = gr.Button(
                         "Recognize text",
@@ -671,6 +706,7 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                         boxed_image_output = gr.Image(
                             label="Boxed Image",
                             elem_classes=["boxed-image-display"],
+                            interactive=False,
                         )
 
             with gr.Accordion("Metrics", open=False):
@@ -682,6 +718,13 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                 raw_output = gr.JSON(
                     label="Raw JSON",
                 )
+
+            with gr.Accordion(
+                "Accessibility statement",
+                open=False,
+                elem_classes=["accessibility-statement"],
+            ):
+                gr.Markdown(accessibility_statement)
 
             submit_button.click(
                 fn=process_image,
@@ -703,6 +746,12 @@ with gr.Blocks(title="Handwritten Text Recognition") as demo:
                 ],
             )
 
+    try_recognition_button.click(
+        fn=lambda: gr.update(selected="recognition"),
+        inputs=None,
+        outputs=[tabs],
+    )
+
 demo.launch(
     theme=gr.themes.Ocean(),
     css=get_css_with_theme(),
@@ -710,3 +759,4 @@ demo.launch(
     #share=True, #If you want a temporary public link, uncomment this
     #root_path="/htr/", Uncomment when running behind a reverse proxy with a subpath (e.g., /htr/)
 )
+
