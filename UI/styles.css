@@ -152,6 +152,9 @@ footer {
     color: var(--text-placeholder) !important;
 }
 
+footer[aria-label="Gradio footer navigation"] {
+    display: none !important;
+}
 
 /* Header with logo */
 #app-header {
@@ -181,6 +184,89 @@ footer {
 #app-header-text p {
     color: var(--text-secondary) !important;
     margin: 0;
+}
+
+#try-recognition-button {
+    max-width: 280px;
+    margin: 10px auto 20px auto;
+}
+
+/* ==========================================================
+   Force Gradio UI to look identical in light and dark mode
+   ========================================================== */
+
+/* Gradio navigation tabs */
+.gradio-container .tabs button {
+    color: var(--text-secondary) !important;
+}
+
+.gradio-container .tabs button:hover {
+    background: var(--bg-secondary) !important;
+    color: var(--text-primary) !important;
+}
+
+.gradio-container .tabs button.selected {
+    color: var(--text-primary) !important;
+}
+
+.gradio-container .tabs button:focus-visible {
+    outline: none !important;
+    box-shadow: inset 0 0 0 2px var(--border-focus) !important;
+}
+
+/* ==========================================================
+   DROPDOWN
+   Keep the same dark appearance regardless of browser theme
+   ========================================================== */
+.dark-dropdown {
+    --background-fill-primary: var(--bg-secondary);
+    --background-fill-secondary: var(--border-default);
+    --body-text-color: var(--text-primary);
+}
+
+/* Select field */
+.dark-dropdown .wrap-inner {
+    background: var(--bg-input) !important;
+    color: var(--text-primary) !important;
+    border-radius: 8px !important;
+}
+
+.dark-dropdown input {
+    background: transparent !important;
+    color: var(--text-primary) !important;
+}
+
+/* Open dropdown */
+.dark-dropdown .options,
+.dark-dropdown .options li {
+    background: var(--bg-secondary) !important;
+    color: var(--text-primary) !important;
+}
+
+.dark-dropdown .options {
+    border: 1px solid var(--border-input) !important;
+}
+
+.dark-dropdown .options li:hover,
+.dark-dropdown .options li.active {
+    background: var(--border-default) !important;
+}
+
+.dark-dropdown:focus-within .wrap-inner {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+}
+
+/* accessibility */
+.accessibility-statement {
+    margin-top: 32px;
+    border-top: 1px solid var(--border-default) !important;
+    border-left: none !important;
+    border-right: none !important;
+    border-bottom: none !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    max-width: 800px
 }
 
 /* ==========================================================
